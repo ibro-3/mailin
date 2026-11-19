@@ -71,6 +71,7 @@ Both wizards now use the same information architecture:
 | Item | Finding | Status |
 |---|---|---|
 | Provider data | Both wizards read labels, auth hints, required-OAuth flag and server suggestions from `ProviderPreset` in `mailin-core`, so fixing a provider once fixes both. | existing |
+| Error feedback | IMAP/SMTP responses that say an app password is required keep that remedy in the user-facing message instead of collapsing into "check credentials". | fixed |
 | Contrast | `crates/mailin-core/tests/wcag_contrast.rs` asserts AA for light, dark and high-contrast token sets; all three pass. | existing |
 | Automated tests | `cargo test -p mailin-core` passes (including contrast); `cargo check --workspace` and `cargo check -p mailin-gtk` pass. | existing |
 | Keyboard reachability | Advanced controls are hidden, not removed, and remain in the tab order when disclosed. | manual |
