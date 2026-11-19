@@ -558,6 +558,21 @@ pub fn add_column(grid: &Grid, unit: GridUnitType, value: f64) -> Result<()> {
     Ok(())
 }
 
+/// A single-row grid built from column definitions.
+///
+/// Horizontal `StackPanel`s measure their children at their desired width, so
+/// `HorizontalAlignment::Stretch` has no effect along the stacking axis.
+/// Rows that need one side to absorb the spare width use a Grid instead:
+/// `[(Auto, 0.0), (Star, 1.0), (Auto, 0.0)]` keeps the outer controls at the
+/// edges and lets the middle column grow.
+pub fn grid_row(columns: &[(GridUnitType, f64)]) -> Result<Grid> {
+    let grid = Grid::new().context("could not create a grid row")?;
+    for (unit, value) in columns {
+        add_column(&grid, *unit, *value)?;
+    }
+    Ok(grid)
+}
+
 /// Convenience wrappers for the three grid sizing modes.
 pub fn auto_row(grid: &Grid) -> Result<()> {
     add_row(grid, GridUnitType::Auto, 0.0)
@@ -567,8 +582,16 @@ pub fn star_row(grid: &Grid) -> Result<()> {
     add_row(grid, GridUnitType::Star, 1.0)
 }
 
-pub fn star_column(grid: &Grid) -> Result<()> {
-    add_column(grid, GridUnitType::Star, 1.0)
+pub fn star_column(grid: &Grid) -> Result<ColumnDefinition> {
+    let column: ColumnDefinition = load(&format!("<ColumnDefinition xmlns=\"{XMLNS}\" />"))?;
+    column.SetWidth(GridLength {
+        value: 1.0,
+        grid_unit_type: GridUnitType::Star,
+    })?;
+    grid.ColumnDefinitions()
+        .context("could not read grid columns")?
+        .Append(&column)?;
+    Ok(column)
 }
 
 /// Pixel-sized column, used for the folder and message panes.
@@ -578,7 +601,7 @@ pub fn pixel_column(grid: &Grid, width: f64) -> Result<()> {
 
 /// Star-sized column with minimum width (responsive).
 /// Uses GridUnitType::Star with a MinWidth constraint.
-pub fn star_column_min(grid: &Grid, min_width: f64, max_width: f64) -> Result<()> {
+pub fn star_column_min(grid: &Grid, min_width: f64, max_width: f64) -> Result<ColumnDefinition> {
     let column: ColumnDefinition = load(&format!(
         "<ColumnDefinition xmlns=\"{XMLNS}\" MinWidth=\"{min_width}\" />"
     ))?;
@@ -592,7 +615,7 @@ pub fn star_column_min(grid: &Grid, min_width: f64, max_width: f64) -> Result<()
     grid.ColumnDefinitions()
         .context("could not read grid columns")?
         .Append(&column)?;
-    Ok(())
+    Ok(column)
 }
 
 /// Show or hide an element without removing it from its parent.
@@ -741,6 +764,10 @@ pub fn height(element: &impl Interface, height: f64) -> Result<()> {
 }
 
 /// Stretch a framework element horizontally in its parent.
+///
+/// This only helps in parents that allocate width to children (a Grid cell or
+/// a vertical StackPanel). It has no effect along a horizontal StackPanel's
+/// stacking axis — use a Grid with a star column for those rows.
 pub fn stretch_horizontal(element: &impl Interface) -> Result<()> {
     let element: FrameworkElement = element.cast()?;
     element.SetHorizontalAlignment(HorizontalAlignment::Stretch)?;
@@ -754,7 +781,10 @@ pub fn set_xaml_root(element: &impl Interface, root: &XamlRoot) -> Result<()> {
     Ok(())
 }
 
-/// The default padding used for list rows and form fields.
+/// Padding for Control-derived elements (buttons, text boxes, etc.).
+///
+/// Panels do not implement `IControl` and have no Padding property; put the
+/// spacing on the panel's `Margin` instead.
 pub fn padding(
     element: &impl Interface,
     left: f64,
@@ -879,9 +909,12 @@ pub fn switch_row(
     accessible_name: Option<&str>,
     accessible_on: Option<&str>,
     accessible_off: Option<&str>,
-) -> Result<(StackPanel, mailin_winui_sys::ToggleSwitch)> {
+) -> Result<(Grid, mailin_winui_sys::ToggleSwitch)> {
     let tokens = design_tokens::tokens();
-    let row = stack(Orientation::Horizontal, tokens.spacing.sm)?;
+    // A horizontal StackPanel would give the labels only their desired width,
+    // leaving the switch next to the text instead of at the end of the row.
+    // A star column absorbs the spare width at every pane size.
+    let row = grid_row(&[(GridUnitType::Star, 1.0), (GridUnitType::Auto, 0.0)])?;
     let labels = stack(Orientation::Vertical, tokens.spacing.xs)?;
     let title_block = text(title)?;
     title_block.SetFontWeight(tokens.semibold_weight())?;
@@ -890,7 +923,6 @@ pub fn switch_row(
     subtitle_element.SetOpacity(tokens.colors.subtitle_opacity)?;
     append(&labels, &title_block)?;
     append(&labels, &subtitle_block)?;
-    stretch_horizontal(&labels)?;
     append(&row, &labels)?;
 
     let toggle = mailin_winui_sys::ToggleSwitch::new().context("could not create a toggle")?;
@@ -907,6 +939,7 @@ pub fn switch_row(
     }
     let toggle_element: FrameworkElement = toggle.cast()?;
     toggle_element.SetVerticalAlignment(VerticalAlignment::Center)?;
+    set_column(&toggle, 1)?;
     append(&row, &toggle)?;
     Ok((row, toggle))
 }

@@ -7,7 +7,9 @@
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
-use mailin_core::autoconfig::{self, Suggestion};
+use mailin_core::autoconfig::{
+    self, PROVIDER_PRESETS, ProviderPreset, Suggestion, provider_for_email,
+};
 use mailin_core::{
     Account, AccountId, AuthMethod, OAuth2Tokens, OAuthProvider, PendingAuthorization, Security,
     ServerSettings,
@@ -239,15 +241,64 @@ pub fn present(
     let identity = ui::subheading("Account")?;
     ui::append(&form, &identity)?;
 
-    let name = ui::text_box("Ada Lovelace", Some("Account name"))?;
+    // The address is the only required field on the primary path. Display name
+    // is derived from it, and choosing how to sign in is the one other choice.
     let email = ui::text_box("ada@example.com", Some("Email address"))?;
     let password = ui::password_box("Password")?;
-    let auth_method = ui::combo(&["Password", "OAuth2"], 0, Some("Authentication"))?;
     let password_field = ui::field("Password", &password)?;
-    ui::append(&form, &ui::field("Display name", &name)?)?;
     ui::append(&form, &ui::field("Email address", &email)?)?;
-    ui::append(&form, &ui::field("Authentication", &auth_method)?)?;
     ui::append(&form, &password_field)?;
+
+    // Passive guidance about the detected provider or guessed hosts, kept on
+    // the primary path so "Add Account" is never a blind action.
+    let provider_preset = ui::combo(&email_provider_labels(), 0, Some("Email provider"))?;
+    let provider_preset_field = ui::field("Email provider", &provider_preset)?;
+    ui::set_visible(&provider_preset_field, mode == AccountDialogMode::Add)?;
+    let auth_hint = ui::body_text("")?;
+    let _ = AutomationProperties::SetName(&auth_hint, "Detected server settings");
+    ui::set_visible(&auth_hint, false)?;
+    ui::append(&form, &auth_hint)?;
+    let use_oauth = ui::button(
+        "Use OAuth2",
+        Some("Use OAuth2"),
+        Some("Switch authentication to OAuth2 for this provider"),
+    )?;
+    ui::set_visible(&use_oauth, false)?;
+    ui::append(&form, &use_oauth)?;
+
+    // One collapsed section holds every uncommon control. It is closed in Add
+    // mode and open in Edit mode, where the existing settings matter.
+    let advanced_toggle = ui::button(
+        "Advanced setup",
+        Some("Advanced setup"),
+        Some("Show or hide advanced account settings"),
+    )?;
+    let advanced_panel = ui::stack_lg(mailin_winui_sys::Orientation::Vertical)?;
+    ui::set_visible(&advanced_panel, mode == AccountDialogMode::Edit)?;
+
+    let name = ui::text_box("Ada Lovelace", Some("Account name"))?;
+    ui::append(&advanced_panel, &ui::field("Display name", &name)?)?;
+    ui::append(&advanced_panel, &provider_preset_field)?;
+    let auth_method = ui::combo(&["Password", "OAuth2"], 0, Some("Authentication"))?;
+    ui::append(&advanced_panel, &ui::field("Authentication", &auth_method)?)?;
+
+    let server_toggle = ui::button(
+        "Show server settings",
+        Some("Show server settings"),
+        Some("Show or hide the IMAP and SMTP settings"),
+    )?;
+    ui::append(&advanced_panel, &server_toggle)?;
+    let server_panel = ui::stack_sm(mailin_winui_sys::Orientation::Vertical)?;
+    ui::set_visible(&server_panel, mode == AccountDialogMode::Edit)?;
+    ui::append(&advanced_panel, &server_panel)?;
+
+    // Connection testing is an advanced action, not a primary footer button.
+    let test = ui::button(
+        "Test Connection",
+        Some("Test Connection"),
+        Some("Test IMAP and SMTP connection"),
+    )?;
+    ui::append(&advanced_panel, &test)?;
 
     // OAuth2 sign-in section, hidden while password authentication is active.
     let oauth_panel = ui::stack_sm(mailin_winui_sys::Orientation::Vertical)?;
@@ -279,46 +330,48 @@ pub fn present(
     ui::append(&oauth_panel, &oauth_status)?;
     ui::set_visible(&oauth_panel, false)?;
     ui::append(&form, &oauth_panel)?;
+    ui::append(&form, &advanced_toggle)?;
+    ui::append(&form, &advanced_panel)?;
 
     let incoming = ui::subheading("Incoming mail (IMAP)")?;
-    ui::append(&form, &incoming)?;
+    ui::append(&server_panel, &incoming)?;
     let imap_host = ui::text_box("imap.example.com", Some("IMAP server"))?;
     let imap_port = ui::text_box("993", Some("Port"))?;
     let imap_user = ui::text_box("Leave empty to use the email address", Some("Username"))?;
     let imap_security = ui::combo(&["TLS", "STARTTLS", "None"], 0, Some("Encryption"))?;
-    ui::append(&form, &ui::field("IMAP server", &imap_host)?)?;
-    ui::append(&form, &ui::field("Port", &imap_port)?)?;
-    ui::append(&form, &ui::field("Username", &imap_user)?)?;
-    ui::append(&form, &ui::field("Encryption", &imap_security)?)?;
+    ui::append(&server_panel, &ui::field("IMAP server", &imap_host)?)?;
+    ui::append(&server_panel, &ui::field("Port", &imap_port)?)?;
+    ui::append(&server_panel, &ui::field("Username", &imap_user)?)?;
+    ui::append(&server_panel, &ui::field("Encryption", &imap_security)?)?;
     let imap_security_warning =
         ui::body_text("Warning: no encryption. Passwords and mail may be sent in clear text.")?;
     ui::set_visible(&imap_security_warning, false)?;
-    ui::append(&form, &imap_security_warning)?;
+    ui::append(&server_panel, &imap_security_warning)?;
 
     let outgoing = ui::subheading("Outgoing mail (SMTP)")?;
-    ui::append(&form, &outgoing)?;
+    ui::append(&server_panel, &outgoing)?;
     let smtp_host = ui::text_box("smtp.example.com", Some("SMTP server"))?;
     let smtp_port = ui::text_box("465", Some("Port"))?;
     let smtp_user = ui::text_box("Leave empty to use the email address", Some("Username"))?;
     let smtp_security = ui::combo(&["TLS", "STARTTLS", "None"], 0, Some("Encryption"))?;
-    ui::append(&form, &ui::field("SMTP server", &smtp_host)?)?;
-    ui::append(&form, &ui::field("Port", &smtp_port)?)?;
-    ui::append(&form, &ui::field("Username", &smtp_user)?)?;
-    ui::append(&form, &ui::field("Encryption", &smtp_security)?)?;
+    ui::append(&server_panel, &ui::field("SMTP server", &smtp_host)?)?;
+    ui::append(&server_panel, &ui::field("Port", &smtp_port)?)?;
+    ui::append(&server_panel, &ui::field("Username", &smtp_user)?)?;
+    ui::append(&server_panel, &ui::field("Encryption", &smtp_security)?)?;
     let smtp_security_warning =
         ui::body_text("Warning: no encryption. Passwords and mail may be sent in clear text.")?;
     ui::set_visible(&smtp_security_warning, false)?;
-    ui::append(&form, &smtp_security_warning)?;
+    ui::append(&server_panel, &smtp_security_warning)?;
 
     // Per-account poll interval override; empty or 0 means "use the global default".
     let sync_heading = ui::subheading("Synchronization")?;
-    ui::append(&form, &sync_heading)?;
+    ui::append(&advanced_panel, &sync_heading)?;
     let poll_interval = ui::text_box("0", Some("Poll interval override (seconds)"))?;
     poll_interval.SetPlaceholderText(
         "Seconds between polls for this account; 0 or empty uses the global default (15 or more)",
     )?;
     ui::append(
-        &form,
+        &advanced_panel,
         &ui::field("Poll interval override (seconds)", &poll_interval)?,
     )?;
 
@@ -339,48 +392,48 @@ pub fn present(
     signature_html.SetAcceptsReturn(true)?;
     signature_html.SetTextWrapping(mailin_winui_sys::TextWrapping::Wrap)?;
     ui::height(&signature_html, 120.0)?;
-    ui::append(&form, &signature_heading)?;
-    ui::append(&form, &signature)?;
-    ui::append(&form, &signature_html_heading)?;
-    ui::append(&form, &signature_html)?;
+    ui::append(&advanced_panel, &signature_heading)?;
+    ui::append(&advanced_panel, &signature)?;
+    ui::append(&advanced_panel, &signature_html_heading)?;
+    ui::append(&advanced_panel, &signature_html)?;
 
     // Remote-content allowlist: domains whose images and resources always load.
     let trust_heading = ui::subheading("Trusted senders for remote content")?;
     let trust_desc = ui::body_text(
         "Messages from these domains always load remote content, regardless of the global setting.",
     )?;
-    ui::append(&form, &trust_heading)?;
-    ui::append(&form, &trust_desc)?;
+    ui::append(&advanced_panel, &trust_heading)?;
+    ui::append(&advanced_panel, &trust_desc)?;
     let trust_list =
         mailin_winui_sys::ListView::new().context("could not create the trust list")?;
     trust_list
         .cast::<IListViewBase>()?
         .SetSelectionMode(mailin_winui_sys::ListViewSelectionMode::None)?;
     ui::height(&trust_list, 120.0)?;
-    ui::append(&form, &trust_list)?;
+    ui::append(&advanced_panel, &trust_list)?;
 
     // Contacts manager: per-account contacts for compose autocomplete.
     let contacts_heading = ui::subheading("Contacts")?;
     let contacts_desc = ui::body_text(
         "Manage contacts for autocomplete in compose. Auto-seeded from mail or added manually.",
     )?;
-    ui::append(&form, &contacts_heading)?;
-    ui::append(&form, &contacts_desc)?;
+    ui::append(&advanced_panel, &contacts_heading)?;
+    ui::append(&advanced_panel, &contacts_desc)?;
     let contacts_list =
         mailin_winui_sys::ListView::new().context("could not create the contacts list")?;
     contacts_list
         .cast::<IListViewBase>()?
         .SetSelectionMode(mailin_winui_sys::ListViewSelectionMode::None)?;
     ui::height(&contacts_list, 120.0)?;
-    ui::append(&form, &contacts_list)?;
+    ui::append(&advanced_panel, &contacts_list)?;
 
     let scroller = ui::scroll(&form)?;
     ui::set_row(&scroller, 1)?;
     ui::append(&root, &scroller)?;
 
-    let footer = ui::stack_sm(mailin_winui_sys::Orientation::Horizontal)?;
-    ui::margin_lg(&footer)?;
-    ui::margin_vertical(&footer, 8.0)?;
+    // Feedback lives above the action row so a message is never visually
+    // attached to the buttons that produced it.
+    let footer_area = ui::stack_sm(mailin_winui_sys::Orientation::Vertical)?;
     let error: TextBlock = ui::text("")?;
     let _ = error.SetIsTextSelectionEnabled(true);
     // Live region for validation/connection error announcements
@@ -389,45 +442,84 @@ pub fn present(
         mailin_winui_sys::AutomationLiveSetting::Assertive,
     )?;
     ui::set_visible(&error, false)?;
-    ui::append(&footer, &error)?;
+    ui::margin_horizontal(&error, 20.0)?;
+    ui::append(&footer_area, &error)?;
+
+    let footer = ui::stack_sm(mailin_winui_sys::Orientation::Horizontal)?;
+    ui::margin_lg(&footer)?;
+    ui::margin_vertical(&footer, 8.0)?;
     let spacer = ui::text("")?;
     ui::stretch_horizontal(&spacer)?;
     ui::append(&footer, &spacer)?;
 
-    let test = ui::button(
-        "Test Connection",
-        Some("Test Connection"),
-        Some("Test IMAP and SMTP connection"),
-    )?;
     let cancel = ui::button("Cancel", Some("Cancel"), Some("Cancel without saving"))?;
     let save = ui::button(
         save_label,
-        Some("Save account"),
-        Some("Save account settings"),
+        Some(save_label),
+        Some(if mode == AccountDialogMode::Add {
+            "Create the account and start syncing"
+        } else {
+            "Save account settings"
+        }),
     )?;
+    ui::accent_button(&save)?;
 
-    // Remove button for edit mode
+    // Destructive action lives in its own section, not in the footer.
     let remove = match mode {
-        AccountDialogMode::Edit => Some(ui::destructive_button(
-            "Remove Account",
-            Some("Remove Account"),
-            Some("Permanently delete this account and all its data"),
-        )?),
+        AccountDialogMode::Edit => {
+            ui::append(&advanced_panel, &ui::subheading("Danger zone")?)?;
+            ui::append(
+                &advanced_panel,
+                &ui::body_text("Removing an account also deletes its local mail cache.")?,
+            )?;
+            Some(ui::destructive_button(
+                "Remove Account",
+                Some("Remove Account"),
+                Some("Permanently delete this account and all its data"),
+            )?)
+        }
         AccountDialogMode::Add => None,
     };
-
     if let Some(remove) = &remove {
-        ui::append(&footer, remove)?;
+        ui::append(&advanced_panel, remove)?;
     }
+
     ui::append(&footer, &test)?;
     ui::append(&footer, &cancel)?;
     ui::append(&footer, &save)?;
-    ui::set_row(&footer, 2)?;
-    ui::append(&root, &footer)?;
+    ui::append(&footer_area, &footer)?;
+    ui::set_row(&footer_area, 2)?;
+    ui::append(&root, &footer_area)?;
 
     let window = Window::new().context("could not create the wizard window")?;
     window.SetTitle(title_text)?;
+    if let Ok(window2) = window.cast::<mailin_winui_sys::IWindow2>()
+        && let Ok(app_window) = window2.AppWindow()
+    {
+        // Fit a 768 px-tall screen with a taskbar; the form scrolls if more
+        // room is needed. Resizing is a suggestion, not a minimum, so the
+        // user can still grow the window or snap it.
+        let _ = app_window.Resize(mailin_winui_sys::SizeInt32 {
+            width: 600,
+            height: 700,
+        });
+    }
     window.SetContent(&root)?;
+
+    // Escape closes the account window, the standard Windows dismissal for a
+    // modal setup surface. Attached to the content root so it works wherever
+    // focus is inside the form.
+    let escape = mailin_winui_sys::KeyboardAccelerator::new()
+        .context("could not create the Escape accelerator")?;
+    escape.SetKey(mailin_winui_sys::VirtualKey::Escape)?;
+    let escape_revoker = escape.Invoked({
+        let window = window.clone();
+        move |_, _| {
+            let _ = window.Close();
+        }
+    })?;
+    revokers.keep(escape_revoker);
+    ui::add_keyboard_accelerator(&root, &escape)?;
 
     let oauth_tokens: Arc<Mutex<OAuth2Tokens>> = Arc::new(Mutex::new(OAuth2Tokens::default()));
     let previous_provider = Arc::new(Mutex::new(OAuthProvider::default()));
@@ -440,7 +532,7 @@ pub fn present(
 
     // Trust list container: a vertical stack of rows (domain + remove button)
     let trust_container = ui::stack_xs(mailin_winui_sys::Orientation::Vertical)?;
-    ui::append(&form, &trust_container)?;
+    ui::append(&advanced_panel, &trust_container)?;
 
     // Helper to rebuild the trust list UI
     fn repopulate_trust_list(
@@ -499,7 +591,7 @@ pub fn present(
 
     // Contacts container: a vertical stack of rows (email + name + edit/remove buttons)
     let contacts_container = ui::stack_xs(mailin_winui_sys::Orientation::Vertical)?;
-    ui::append(&form, &contacts_container)?;
+    ui::append(&advanced_panel, &contacts_container)?;
 
     // Helper to rebuild the contacts list UI
     fn repopulate_contacts_list(
@@ -811,6 +903,109 @@ pub fn present(
         poll_interval,
         sync,
     };
+
+    // Provider guidance: a recognized provider or domain explains its
+    // password requirements; "Other IMAP server" expands the server settings
+    // so hosts can be entered by hand. Recognizing a domain never changes the
+    // authentication method by itself.
+    let update_guidance: Arc<dyn Fn() + Send + Sync> = Arc::new({
+        let email = rows.email.clone();
+        let provider_preset = provider_preset.clone();
+        let auth_hint = auth_hint.clone();
+        let use_oauth = use_oauth.clone();
+        move || {
+            let preset = quick_provider(ui::selected_index(&provider_preset), &email);
+            let suggestion = preset
+                .map(|preset| preset.suggestion())
+                .or_else(|| autoconfig::suggest(&ui::text_value(&email)));
+            let _ = ui::set_visible(&auth_hint, suggestion.is_some());
+            let _ = ui::set_visible(
+                &use_oauth,
+                preset.is_some_and(ProviderPreset::requires_oauth2),
+            );
+            if let Some(preset) = preset {
+                let _ = auth_hint.SetText(preset.auth_hint());
+            } else if let Some(suggestion) = suggestion {
+                let _ = auth_hint.SetText(&format!(
+                    "Suggested servers: {} / {}. Open Advanced setup to change them.",
+                    suggestion.imap_host, suggestion.smtp_host
+                ));
+            }
+        }
+    });
+
+    let server_open = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let set_server_open: Arc<dyn Fn(bool) + Send + Sync> = Arc::new({
+        let server_panel = server_panel.clone();
+        let server_toggle = server_toggle.clone();
+        let server_open = Arc::clone(&server_open);
+        move |open| {
+            server_open.store(open, std::sync::atomic::Ordering::Relaxed);
+            let _ = ui::set_visible(&server_panel, open);
+            let label = if open {
+                "Hide server settings"
+            } else {
+                "Show server settings"
+            };
+            let _ = ui::set_button_label(&server_toggle, label);
+        }
+    });
+    revokers.keep(ui::on_click(&server_toggle, {
+        let set_server_open = Arc::clone(&set_server_open);
+        let server_open = Arc::clone(&server_open);
+        move || {
+            let open = !server_open.load(std::sync::atomic::Ordering::Relaxed);
+            set_server_open(open);
+        }
+    })?);
+    // Edit mode must always expose the existing server settings.
+    if mode == AccountDialogMode::Edit {
+        set_server_open(true);
+    }
+
+    // A single disclosure for all uncommon controls. Add mode starts closed;
+    // Edit mode starts open so existing per-account settings are discoverable.
+    let advanced_open = Arc::new(std::sync::atomic::AtomicBool::new(
+        mode == AccountDialogMode::Edit,
+    ));
+    let set_advanced_open: Arc<dyn Fn(bool) + Send + Sync> = Arc::new({
+        let advanced_panel = advanced_panel.clone();
+        let advanced_toggle = advanced_toggle.clone();
+        let advanced_open = Arc::clone(&advanced_open);
+        move |open| {
+            advanced_open.store(open, std::sync::atomic::Ordering::Relaxed);
+            let _ = ui::set_visible(&advanced_panel, open);
+            let label = if open {
+                "Hide advanced setup"
+            } else {
+                "Advanced setup"
+            };
+            let _ = ui::set_button_label(&advanced_toggle, label);
+        }
+    });
+    revokers.keep(ui::on_click(&advanced_toggle, {
+        let set_advanced_open = Arc::clone(&set_advanced_open);
+        let advanced_open = Arc::clone(&advanced_open);
+        move || {
+            let open = !advanced_open.load(std::sync::atomic::Ordering::Relaxed);
+            set_advanced_open(open);
+        }
+    })?);
+    set_advanced_open(mode == AccountDialogMode::Edit);
+
+    revokers.keep(ui::on_click(&use_oauth, {
+        let email = rows.email.clone();
+        let provider_preset = provider_preset.clone();
+        let auth_method = rows.auth_method.clone();
+        let oauth_provider = rows.oauth_provider.clone();
+        move || {
+            if let Some(preset) = quick_provider(ui::selected_index(&provider_preset), &email) {
+                ui::select_index(&oauth_provider, provider_index(preset.oauth_provider()));
+            }
+            ui::select_index(&auth_method, auth_index(AuthMethod::OAuth2));
+        }
+    })?);
+
     revokers.keep(ui::on_text_changed(&rows.email, {
         let rows_email = rows.email.clone();
         let widgets = SuggestionWidgets {
@@ -823,6 +1018,7 @@ pub fn present(
         };
         let last_suggestion = Arc::clone(&last_suggestion);
         let programmatic = Arc::clone(&programmatic);
+        let update_guidance = Arc::clone(&update_guidance);
         move || {
             if programmatic.load(std::sync::atomic::Ordering::Relaxed) {
                 return;
@@ -865,6 +1061,56 @@ pub fn present(
             if let Ok(mut slot) = last_suggestion.lock() {
                 *slot = Some(suggestion);
             }
+            update_guidance();
+        }
+    })?);
+
+    // A named provider is an explicit choice: override any server fields
+    // already on screen and record the suggestion so a later email edit does
+    // not replace it with a domain-based one.
+    revokers.keep(ui::on_selection_changed(&provider_preset, {
+        let provider_preset = provider_preset.clone();
+        let widgets = SuggestionWidgets {
+            imap_host: rows.imap_host.clone(),
+            imap_port: rows.imap_port.clone(),
+            imap_security: rows.imap_security.clone(),
+            smtp_host: rows.smtp_host.clone(),
+            smtp_port: rows.smtp_port.clone(),
+            smtp_security: rows.smtp_security.clone(),
+        };
+        let last_suggestion = Arc::clone(&last_suggestion);
+        let programmatic = Arc::clone(&programmatic);
+        let update_guidance = Arc::clone(&update_guidance);
+        let set_server_open = Arc::clone(&set_server_open);
+        move || {
+            let index = ui::selected_index(&provider_preset);
+            let Some(preset) = email_provider_at(index) else {
+                update_guidance();
+                // The trailing "Other IMAP server" entry needs manual hosts.
+                if index == email_provider_labels().len() - 1 && mode == AccountDialogMode::Add {
+                    set_server_open(true);
+                }
+                return;
+            };
+            let suggestion = preset.suggestion();
+            programmatic.store(true, std::sync::atomic::Ordering::Relaxed);
+            let _ = widgets.imap_host.SetText(&suggestion.imap_host);
+            let _ = widgets.imap_port.SetText(&suggestion.imap_port.to_string());
+            ui::select_index(
+                &widgets.imap_security,
+                security_index(suggestion.imap_security),
+            );
+            let _ = widgets.smtp_host.SetText(&suggestion.smtp_host);
+            let _ = widgets.smtp_port.SetText(&suggestion.smtp_port.to_string());
+            ui::select_index(
+                &widgets.smtp_security,
+                security_index(suggestion.smtp_security),
+            );
+            if let Ok(mut slot) = last_suggestion.lock() {
+                *slot = Some(suggestion);
+            }
+            programmatic.store(false, std::sync::atomic::Ordering::Relaxed);
+            update_guidance();
         }
     })?);
 
@@ -1022,6 +1268,16 @@ pub fn present(
         let error = error.clone();
         move || {
             let draft = rows.draft();
+            // The primary action is on the first screen now, so validate the
+            // address here instead of relying on a second step.
+            if mode == AccountDialogMode::Add {
+                let email = draft.email.trim();
+                if email.is_empty() || !email.contains('@') {
+                    let _ = error.SetText("Enter a valid email address.");
+                    let _ = ui::set_visible(&error, true);
+                    return;
+                }
+            }
             let password = draft.password.clone();
             let is_oauth = draft.auth_method == AuthMethod::OAuth2;
             // In edit mode, we don't require password if it's empty (keep existing)
@@ -1196,6 +1452,31 @@ fn auth_at(index: usize) -> AuthMethod {
     }
 }
 
+/// Labels for the email-provider shortcut: an automatic entry, the named
+/// presets, then a manual entry.
+fn email_provider_labels() -> Vec<&'static str> {
+    let mut labels = vec!["Automatic (from email address)"];
+    labels.extend(PROVIDER_PRESETS.iter().map(|preset| preset.label()));
+    labels.push("Other IMAP server");
+    labels
+}
+
+fn email_provider_at(index: usize) -> Option<ProviderPreset> {
+    index
+        .checked_sub(1)
+        .and_then(|offset| PROVIDER_PRESETS.get(offset).copied())
+}
+
+/// An explicit preset wins; a known domain is the fallback. The trailing
+/// "Other IMAP server" entry opts out of quick setup entirely.
+fn quick_provider(index: usize, email: &TextBox) -> Option<ProviderPreset> {
+    if index == email_provider_labels().len() - 1 {
+        None
+    } else {
+        email_provider_at(index).or_else(|| provider_for_email(&ui::text_value(email)))
+    }
+}
+
 fn provider_labels() -> [&'static str; 5] {
     [
         OAuthProvider::Google.label(),
@@ -1329,6 +1610,36 @@ mod tests {
             sync: mailin_core::AccountSyncSettings::default(),
             poll_interval_raw: String::new(),
         }
+    }
+
+    #[test]
+    fn guidance_tracks_the_selected_provider_or_email_domain() {
+        for (index, preset) in PROVIDER_PRESETS.iter().enumerate() {
+            assert_eq!(email_provider_at(index + 1), Some(*preset));
+        }
+        // The domain table, not the display label, drives detection.
+        assert_eq!(
+            provider_for_email("ada@outlook.com"),
+            Some(ProviderPreset::Outlook)
+        );
+        assert_eq!(
+            provider_for_email("ada@hotmail.com"),
+            Some(ProviderPreset::Outlook)
+        );
+        assert!(ProviderPreset::Outlook.requires_oauth2());
+        assert!(!ProviderPreset::Gmail.requires_oauth2());
+        assert!(!email_provider_labels().is_empty());
+        assert_eq!(email_provider_at(email_provider_labels().len() - 1), None);
+    }
+
+    #[test]
+    fn email_provider_presets_round_trip_through_combo_index() {
+        for (offset, preset) in PROVIDER_PRESETS.iter().enumerate() {
+            assert_eq!(email_provider_at(offset + 1), Some(*preset));
+        }
+        assert_eq!(email_provider_at(0), None);
+        assert_eq!(email_provider_at(PROVIDER_PRESETS.len() + 1), None);
+        assert_eq!(email_provider_labels().len(), PROVIDER_PRESETS.len() + 2);
     }
 
     #[test]

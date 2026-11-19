@@ -20,7 +20,7 @@ use mailin_core::{
 use secrecy::ExposeSecret;
 
 use crate::app::AppState;
-use crate::autoconfig::{self, Suggestion};
+use crate::autoconfig::{self, PROVIDER_PRESETS, ProviderPreset, Suggestion};
 
 /// Error/status line at the bottom of the wizard. Both semantic classes are
 /// always cleared first so stale styling (e.g. a red "Testing connection…"
@@ -130,6 +130,11 @@ impl ServerDraft {
     }
 }
 
+/// Shared submit callback: the header's Add Account action and the footer
+/// Save button both call through this slot.
+type SubmitAction = Rc<dyn Fn()>;
+type SubmitSlot = Rc<RefCell<Option<SubmitAction>>>;
+
 /// Mode for the account dialog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AccountDialogMode {
@@ -170,6 +175,14 @@ pub fn present(
 
     let name_row = adw::EntryRow::builder().title("Display name").build();
     let email_row = adw::EntryRow::builder().title("Email address").build();
+    // Named providers are a shortcut in Add mode: picking one fills the
+    // server fields below, which stay editable for unusual setups.
+    let provider_preset_row = adw::ComboRow::builder()
+        .title("Email provider")
+        .model(&gtk::StringList::new(&email_provider_labels()))
+        .build();
+    provider_preset_row.set_subtitle("Prefills the server settings.");
+    provider_preset_row.set_visible(mode == AccountDialogMode::Add);
     let password_row = adw::PasswordEntryRow::builder().title("Password").build();
     let auth_method_row = adw::ComboRow::builder()
         .title("Authentication")
@@ -178,7 +191,7 @@ pub fn present(
     let auth_method_row = auth_method_row;
     let oauth_provider_row = adw::ComboRow::builder()
         .title("Provider")
-        .model(&gtk::StringList::new(&provider_labels()))
+        .model(&gtk::StringList::new(&oauth_provider_labels()))
         .build();
     let oauth_client_id_row = adw::EntryRow::builder()
         .title("Client ID (from your provider)")
@@ -219,11 +232,62 @@ pub fn present(
     smtp_user.set_tooltip_text(Some("Leave empty to use the email address"));
     let smtp_security = security_row("Encryption");
 
-    let identity = adw::PreferencesGroup::builder().title("Account").build();
-    identity.add(&name_row);
+    // Passive summary of the settings that will be used. The single "Edit"
+    // button is the only action here: an activatable row with a button inside
+    // it would give assistive tech two competing targets (GNOME HIG).
+    let quick_row = adw::ActionRow::builder().title("Server settings").build();
+    let quick_edit = gtk::Button::with_label("Edit");
+    quick_edit.add_css_class("flat");
+    quick_edit.update_property(&[Property::Label("Edit server settings")]);
+    quick_row.add_suffix(&quick_edit);
+    quick_row.set_visible(false);
+
+    // Provider-specific password guidance: several popular providers reject
+    // the account password entirely, so it stays visible on the primary path.
+    let auth_hint_row = adw::ActionRow::builder().title("Password guidance").build();
+    auth_hint_row.add_css_class("dim-label");
+    auth_hint_row.set_subtitle_lines(4);
+    let use_oauth = gtk::Button::with_label("Use OAuth2");
+    use_oauth.add_css_class("flat");
+    auth_hint_row.add_suffix(&use_oauth);
+    auth_hint_row.set_visible(false);
+
+    // Primary form: only what is needed to add an account. Display name,
+    // authentication method and provider override are progressive disclosure.
+    let identity = adw::PreferencesGroup::builder()
+        .title("Account")
+        .description("Server settings are detected from your email address.")
+        .build();
     identity.add(&email_row);
-    identity.add(&auth_method_row);
+    identity.add(&quick_row);
     identity.add(&password_row);
+    // A single line of provider guidance stays here: for Outlook it is the
+    // only way to learn that password sign-in cannot work.
+    identity.add(&auth_hint_row);
+
+    // Advanced setup keeps uncommon controls reachable without cluttering the
+    // primary path (GNOME HIG: progressive disclosure). Collapsed by default.
+    let advanced = adw::ExpanderRow::builder()
+        .title("Advanced setup")
+        .subtitle("Display name, authentication method and sign-in options")
+        .show_enable_switch(false)
+        .build();
+    advanced.add_row(&name_row);
+    advanced.add_row(&provider_preset_row);
+    advanced.add_row(&auth_method_row);
+    let advanced_group = adw::PreferencesGroup::new();
+    advanced_group.add(&advanced);
+    // Explicit route to the full server editor for every address, including
+    // domains that are not in the provider table.
+    let server_link = adw::ActionRow::builder()
+        .title("Server settings")
+        .subtitle("Review or override the detected IMAP and SMTP settings")
+        .build();
+    let server_link_edit = gtk::Button::with_label("Edit");
+    server_link_edit.add_css_class("flat");
+    server_link_edit.update_property(&[Property::Label("Edit server settings")]);
+    server_link.add_suffix(&server_link_edit);
+    advanced_group.add(&server_link);
 
     let oauth_group = adw::PreferencesGroup::builder()
         .title("OAuth2 sign-in")
@@ -474,6 +538,7 @@ pub fn present(
     // the layout never shifts under the user.
     let account_page = adw::PreferencesPage::new();
     account_page.add(&identity);
+    account_page.add(&advanced_group);
     account_page.add(&oauth_group);
 
     let server_page = adw::PreferencesPage::new();
@@ -483,13 +548,19 @@ pub fn present(
     // Templates/contacts are per-account and require a saved account id.
     if mode == AccountDialogMode::Add {
         let hint = adw::PreferencesGroup::builder()
-            .title("Templates and contacts")
-            .description("Save the account first to manage message templates and contacts.")
+            .title("After saving")
+            .description(
+                "Signatures, templates, contacts and the poll interval are available \
+                 once the account has been added.",
+            )
             .build();
         server_page.add(&hint);
     }
+    signatures.set_visible(mode == AccountDialogMode::Edit);
+    trust_group.set_visible(mode == AccountDialogMode::Edit);
     templates_group.set_visible(mode == AccountDialogMode::Edit);
     contacts_group.set_visible(mode == AccountDialogMode::Edit);
+    poll_group.set_visible(mode == AccountDialogMode::Edit);
     server_page.add(&templates_group);
     server_page.add(&contacts_group);
     server_page.add(&poll_group);
@@ -500,6 +571,15 @@ pub fn present(
     stack.set_visible_child_name("account");
     stack.set_vexpand(true);
 
+    // A recognized provider (explicitly picked or inferred from the address)
+    // is enough to save without visiting the server step. The provider itself
+    // also drives the password guidance shown next to the auth selector.
+    let active_provider: Rc<std::cell::Cell<Option<ProviderPreset>>> =
+        Rc::new(std::cell::Cell::new(None));
+    // The header's primary action is wired before the save handler exists;
+    // this slot is filled once the shared submit action has been built.
+    let submit_action: SubmitSlot = Rc::new(RefCell::new(None));
+
     let header = adw::HeaderBar::new();
     let window_title = adw::WindowTitle::new(title, subtitle);
     header.set_title_widget(Some(&window_title));
@@ -509,7 +589,13 @@ pub fn present(
     back.add_css_class("flat");
     back.set_tooltip_text(Some("Back to the account details"));
     back.update_property(&[Property::Label("Back to the account details")]);
-    let next = gtk::Button::with_label("Continue");
+    // Add mode saves directly from the primary form; Edit mode keeps the
+    // second step for server settings and per-account extras.
+    let next = gtk::Button::with_label(if mode == AccountDialogMode::Add {
+        save_label
+    } else {
+        "Continue"
+    });
     next.add_css_class("suggested-action");
     header.pack_start(&back);
     header.pack_end(&next);
@@ -560,6 +646,15 @@ pub fn present(
     });
 
     let cancel = gtk::Button::with_label("Cancel");
+    // GNOME HIG keeps the secondary action in the header bar on the primary
+    // step, next to the single suggested action, instead of leaving a lone
+    // button in an otherwise empty footer.
+    let header_cancel = gtk::Button::with_label("Cancel");
+    header_cancel.connect_clicked({
+        let cancel = cancel.clone();
+        move |_| cancel.emit_clicked()
+    });
+    header.pack_start(&header_cancel);
     let test = gtk::Button::with_label("Test Connection");
     let save = gtk::Button::with_label(save_label);
     save.add_css_class("suggested-action");
@@ -570,7 +665,8 @@ pub fn present(
     save_spinner.set_visible(false);
     save_spinner.set_valign(gtk::Align::Center);
 
-    // Remove button for edit mode
+    // Destructive actions get their own area rather than sitting between
+    // Test and Cancel in the footer (GNOME HIG: separate, clearly labelled).
     let remove = match mode {
         AccountDialogMode::Edit => {
             let btn = gtk::Button::with_label("Remove Account");
@@ -579,24 +675,42 @@ pub fn present(
         }
         AccountDialogMode::Add => None,
     };
+    if let Some(remove) = &remove {
+        let danger_group = adw::PreferencesGroup::builder()
+            .title("Danger zone")
+            .description("Removing an account also deletes its local mail cache.")
+            .build();
+        let remove_row = adw::ActionRow::builder()
+            .title("Remove account")
+            .subtitle("Stop syncing and delete this account's cached mail.")
+            .build();
+        remove_row.add_suffix(remove);
+        danger_group.add(&remove_row);
+        server_page.add(&danger_group);
+    }
+
+    // Feedback sits above the action row so a validation message is never
+    // visually attached to (or hidden behind) the buttons that caused it.
+    let feedback = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    feedback.set_margin_top(12);
+    feedback.set_margin_start(18);
+    feedback.set_margin_end(18);
+    feedback.append(&error_label);
+    feedback.append(&copy_error);
 
     let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    actions.set_margin_top(12);
+    actions.set_margin_top(6);
     actions.set_margin_bottom(12);
     actions.set_margin_start(18);
     actions.set_margin_end(18);
-    actions.append(&error_label);
-    actions.append(&copy_error);
     actions.append(&test);
-    if let Some(remove) = &remove {
-        actions.append(remove);
-    }
     actions.append(&cancel);
     actions.append(&save_spinner);
     actions.append(&save);
 
     let bottom = gtk::Box::new(gtk::Orientation::Vertical, 0);
     bottom.append(&stage_box);
+    bottom.append(&feedback);
     bottom.append(&actions);
 
     let toolbar = adw::ToolbarView::new();
@@ -612,6 +726,8 @@ pub fn present(
         let next = next.clone();
         let test = test.clone();
         let save = save.clone();
+        let cancel = cancel.clone();
+        let header_cancel = header_cancel.clone();
         let window_title = window_title.clone();
         Rc::new(move |page: &str| {
             let on_account = page == "account";
@@ -621,13 +737,14 @@ pub fn present(
                 test.set_visible(!on_account);
                 save.set_visible(!on_account);
             }
+            let primary_cancel = mode == AccountDialogMode::Add && on_account;
+            header_cancel.set_visible(primary_cancel);
+            cancel.set_visible(!primary_cancel);
             // The subtitle names the step so the user never loses their
             // place in the wizard.
             let step_subtitle = match (mode, on_account) {
-                (AccountDialogMode::Add, true) => "Step 1 of 2 — enter your email address",
-                (AccountDialogMode::Add, false) => {
-                    "Step 2 of 2 — check the server settings and connect"
-                }
+                (AccountDialogMode::Add, true) => "Enter your email address",
+                (AccountDialogMode::Add, false) => "Server settings and connection",
                 (AccountDialogMode::Edit, true) => "Update the account details",
                 (AccountDialogMode::Edit, false) => "Server settings, templates and contacts",
             };
@@ -657,7 +774,16 @@ pub fn present(
         let email_row = email_row.clone();
         let error_label = error_label.clone();
         let imap_host = imap_host.clone();
+        let submit_action = Rc::clone(&submit_action);
         next.connect_clicked(move |_| {
+            // One-click add for every address. Validation and saving share the
+            // same path, and the server editor stays reachable in Advanced.
+            if mode == AccountDialogMode::Add {
+                if let Some(submit) = submit_action.borrow().as_ref() {
+                    submit();
+                }
+                return;
+            }
             let email = email_row.text().trim().to_owned();
             if email.is_empty() || !email.contains('@') {
                 set_status_message(
@@ -906,6 +1032,48 @@ pub fn present(
     let last_suggestion: Rc<RefCell<Option<Suggestion>>> = Rc::new(RefCell::new(None));
     let autoconfig_applying = Rc::new(std::cell::Cell::new(false));
     let autoconfig_caption_active = Rc::new(std::cell::Cell::new(false));
+
+    let update_quick_setup: Rc<dyn Fn()> = {
+        let email_row = email_row.clone();
+        let provider_preset_row = provider_preset_row.clone();
+        let quick_row = quick_row.clone();
+        let auth_hint_row = auth_hint_row.clone();
+        let use_oauth = use_oauth.clone();
+        let active_provider = Rc::clone(&active_provider);
+        Rc::new(move || {
+            let preset = quick_provider(
+                email_provider_at(provider_preset_row.selected()),
+                is_manual_provider(provider_preset_row.selected()),
+                &email_row.text(),
+            );
+            active_provider.set(preset);
+            if mode == AccountDialogMode::Add {
+                // Show what will actually be saved, including the conventional
+                // hosts guessed for an unknown domain, so "Add Account" is
+                // never a blind action.
+                let email = email_row.text();
+                quick_row.set_visible(!email.trim().is_empty());
+                let suggestion = preset
+                    .map(ProviderPreset::suggestion)
+                    .or_else(|| autoconfig::suggest(&email));
+                if let Some(suggestion) = suggestion {
+                    let label = preset.map_or("Suggested", |preset| preset.label());
+                    quick_row.set_subtitle(&format!(
+                        "{label} · {} / {}",
+                        suggestion.imap_host, suggestion.smtp_host
+                    ));
+                } else {
+                    quick_row.set_subtitle("No settings detected yet");
+                }
+            }
+            auth_hint_row.set_visible(preset.is_some());
+            use_oauth.set_visible(preset.is_some_and(ProviderPreset::requires_oauth2));
+            if let Some(preset) = preset {
+                auth_hint_row.set_subtitle(preset.auth_hint());
+            }
+        })
+    };
+
     let clear_autoconfig_caption = {
         let incoming = incoming.clone();
         let autoconfig_caption_active = Rc::clone(&autoconfig_caption_active);
@@ -920,6 +1088,7 @@ pub fn present(
     };
 
     email_row.connect_changed({
+        let update_quick_setup = Rc::clone(&update_quick_setup);
         let imap_host = imap_host.clone();
         let imap_port = imap_port.clone();
         let imap_security = imap_security.clone();
@@ -992,6 +1161,50 @@ pub fn present(
                     autoconfig_reset.set_visible(false);
                 }
             }
+            update_quick_setup();
+        }
+    });
+
+    // A named provider is an explicit choice, so it fills the server fields
+    // even when they contain something else already. Feed the result back into
+    // the autoconfig state so typing an address afterwards does not undo it.
+    provider_preset_row.connect_selected_notify({
+        let update_quick_setup = Rc::clone(&update_quick_setup);
+        let imap_host = imap_host.clone();
+        let imap_port = imap_port.clone();
+        let imap_security = imap_security.clone();
+        let smtp_host = smtp_host.clone();
+        let smtp_port = smtp_port.clone();
+        let smtp_security = smtp_security.clone();
+        let last_suggestion = Rc::clone(&last_suggestion);
+        let autoconfig_applying = Rc::clone(&autoconfig_applying);
+        let autoconfig_caption_active = Rc::clone(&autoconfig_caption_active);
+        let autoconfig_reset = autoconfig_reset.clone();
+        let incoming = incoming.clone();
+        move |row| {
+            let Some(preset) = email_provider_at(row.selected()) else {
+                // Automatic/manual still changes the quick-setup decision.
+                update_quick_setup();
+                return;
+            };
+            let suggestion = preset.suggestion();
+            autoconfig_applying.set(true);
+            imap_host.set_text(&suggestion.imap_host);
+            imap_port.set_text(&suggestion.imap_port.to_string());
+            imap_security.set_selected(security_index(suggestion.imap_security));
+            smtp_host.set_text(&suggestion.smtp_host);
+            smtp_port.set_text(&suggestion.smtp_port.to_string());
+            smtp_security.set_selected(security_index(suggestion.smtp_security));
+            *last_suggestion.borrow_mut() = Some(suggestion);
+            autoconfig_applying.set(false);
+
+            incoming.set_subtitle(&format!(
+                "Suggested for {} — edit to override",
+                preset.label()
+            ));
+            autoconfig_caption_active.set(true);
+            autoconfig_reset.set_visible(true);
+            update_quick_setup();
         }
     });
 
@@ -1061,6 +1274,54 @@ pub fn present(
             incoming.set_subtitle(&incoming_default_desc);
         }
     });
+
+    // Both the summary's Edit button and the Advanced link open the full
+    // server editor. The summary row itself stays passive: one action target.
+    {
+        let open_server = {
+            let stack = stack.clone();
+            let imap_host = imap_host.clone();
+            Rc::new(move || {
+                stack.set_visible_child_name("server");
+                imap_host.grab_focus();
+            })
+        };
+        let for_summary = Rc::clone(&open_server);
+        quick_edit.connect_clicked(move |_| for_summary());
+        let for_link_button = Rc::clone(&open_server);
+        server_link_edit.connect_clicked(move |_| for_link_button());
+    }
+
+    // An explicit switch to OAuth2 for providers where password auth is not
+    // supported. Nothing changes until the user clicks this button.
+    use_oauth.connect_clicked({
+        let auth_method_row = auth_method_row.clone();
+        let oauth_provider_row = oauth_provider_row.clone();
+        let error_label = error_label.clone();
+        let active_provider = Rc::clone(&active_provider);
+        move |_| {
+            if let Some(preset) = active_provider.get() {
+                oauth_provider_row.set_selected(provider_index(preset.oauth_provider()));
+            }
+            auth_method_row.set_selected(auth_index(AuthMethod::OAuth2));
+            clear_status_message(&error_label);
+        }
+    });
+
+    // Enter applies the current step's primary action: Continue/Add Account
+    // on step 1, Save on the server step.
+    for row in [&name_row, &email_row] {
+        let next = next.clone();
+        row.connect_entry_activated(move |_| next.emit_clicked());
+    }
+    for row in [
+        &imap_host, &smtp_host, &imap_port, &smtp_port, &imap_user, &smtp_user,
+    ] {
+        let save = save.clone();
+        row.connect_entry_activated(move |_| save.emit_clicked());
+    }
+
+    update_quick_setup();
 
     cancel.connect_clicked({
         let dialog = dialog.clone();
@@ -1705,7 +1966,10 @@ pub fn present(
     });
 
     let on_saved: Rc<dyn Fn(AccountId)> = Rc::new(on_saved);
-    save.connect_clicked({
+    // One submit path for both the header's Add Account action and the
+    // server step's Save button: validation, busy state, keyring write and
+    // error reporting must behave identically no matter which is clicked.
+    let submit: Rc<dyn Fn()> = Rc::new({
         let dialog = dialog.clone();
         let app = Rc::clone(&app);
         let rows = FormRows {
@@ -1736,11 +2000,22 @@ pub fn present(
         let password_row = password_row.clone();
         let email_row = email_row.clone();
         let save = save.clone();
+        let next = next.clone();
         let save_spinner = save_spinner.clone();
         let account_id: Rc<std::cell::Cell<Option<AccountId>>> =
             Rc::new(std::cell::Cell::new(None));
-        move |_| {
+        move || {
             let draft = rows.draft();
+            // The primary action lives on the first step now, so validate its
+            // fields here instead of only in the Continue handler.
+            if mode == AccountDialogMode::Add {
+                let email = draft.email.trim();
+                if email.is_empty() || !email.contains('@') {
+                    set_status_message(&error_label, "Enter a valid email address.", "error");
+                    email_row.grab_focus();
+                    return;
+                }
+            }
             let password = draft.password.clone();
             let is_oauth = draft.auth_method == AuthMethod::OAuth2;
             // In edit mode, we don't require password if it's empty (keep existing)
@@ -1809,12 +2084,14 @@ pub fn present(
             // seconds: run it off the main thread and show the state in the
             // dialog instead of freezing the window.
             save.set_sensitive(false);
+            next.set_sensitive(false);
             save_spinner.set_visible(true);
             save_spinner.start();
             set_status_message(&error_label, "Saving…", "");
             let mailin = std::sync::Arc::clone(&app.mailin);
             let account_for_save = account.clone();
             let save_button = save.clone();
+            let next_button = next.clone();
             let error_label_for_save = error_label.clone();
             let dialog_for_save = dialog.clone();
             let app_for_save = Rc::clone(&app);
@@ -1828,6 +2105,7 @@ pub fn present(
                     match result {
                         Ok(Err(error)) => {
                             save_button.set_sensitive(true);
+                            next_button.set_sensitive(true);
                             set_status_message(&error_label_for_save, &error.to_string(), "error");
                         }
                         Ok(Ok(())) => {
@@ -1837,6 +2115,7 @@ pub fn present(
                         }
                         Err(failed) => {
                             save_button.set_sensitive(true);
+                            next_button.set_sensitive(true);
                             set_status_message(
                                 &error_label_for_save,
                                 &format!("Could not save the account: {}", failed.message),
@@ -1848,6 +2127,9 @@ pub fn present(
             );
         }
     });
+    let submit_for_save = Rc::clone(&submit);
+    save.connect_clicked(move |_| submit_for_save());
+    *submit_action.borrow_mut() = Some(Rc::clone(&submit));
 
     // Remove account handler (M3a-2: shared destructive confirm).
     if let Some(remove) = remove {
@@ -1995,7 +2277,45 @@ fn auth_at(index: u32) -> AuthMethod {
     }
 }
 
-fn provider_labels() -> [&'static str; 5] {
+/// Labels for the email-provider shortcut, before the named presets and a
+/// trailing "manual" entry.
+fn email_provider_labels() -> Vec<&'static str> {
+    let mut labels = vec!["Automatic (from email address)"];
+    labels.extend(PROVIDER_PRESETS.iter().map(|preset| preset.label()));
+    labels.push("Other IMAP server");
+    labels
+}
+
+/// Preset behind a provider-combo index. The first and last entries keep the
+/// existing automatic/manual behaviour.
+fn email_provider_at(index: u32) -> Option<ProviderPreset> {
+    index
+        .checked_sub(1)
+        .and_then(|offset| PROVIDER_PRESETS.get(offset as usize).copied())
+}
+
+/// True for the trailing "Other IMAP server" entry: an explicit request for
+/// manual server entry must never be overridden by a recognized domain.
+fn is_manual_provider(index: u32) -> bool {
+    index == email_provider_labels().len() as u32 - 1
+}
+
+/// An explicit provider choice wins; otherwise the address domain may supply
+/// one. Unknown domains, and an explicit manual choice, stay on the two-step
+/// flow.
+fn quick_provider(
+    explicit: Option<ProviderPreset>,
+    manual: bool,
+    email: &str,
+) -> Option<ProviderPreset> {
+    if manual {
+        None
+    } else {
+        explicit.or_else(|| autoconfig::provider_for_email(email))
+    }
+}
+
+fn oauth_provider_labels() -> [&'static str; 5] {
     [
         OAuthProvider::Google.label(),
         OAuthProvider::Microsoft.label(),
@@ -2543,6 +2863,37 @@ mod tests {
         ] {
             assert_eq!(provider_at(provider_index(provider)), provider);
         }
+    }
+
+    #[test]
+    fn quick_setup_accepts_provider_or_recognized_domain() {
+        assert_eq!(
+            quick_provider(None, false, "ada@gmail.com"),
+            Some(ProviderPreset::Gmail)
+        );
+        assert_eq!(
+            quick_provider(Some(ProviderPreset::Gmx), false, "ada@gmail.com"),
+            Some(ProviderPreset::Gmx)
+        );
+        assert_eq!(quick_provider(None, false, "ada@example.com"), None);
+        assert_eq!(
+            quick_provider(Some(ProviderPreset::Yahoo), false, ""),
+            Some(ProviderPreset::Yahoo)
+        );
+        // Choosing "Other IMAP server" opts out even for a known domain.
+        assert_eq!(quick_provider(None, true, "ada@gmail.com"), None);
+        assert!(is_manual_provider(email_provider_labels().len() as u32 - 1));
+        assert!(!is_manual_provider(0));
+    }
+
+    #[test]
+    fn email_provider_presets_round_trip_through_combo_index() {
+        for (offset, preset) in PROVIDER_PRESETS.iter().enumerate() {
+            assert_eq!(email_provider_at(offset as u32 + 1), Some(*preset));
+        }
+        assert_eq!(email_provider_at(0), None);
+        assert_eq!(email_provider_at(PROVIDER_PRESETS.len() as u32 + 1), None);
+        assert_eq!(email_provider_labels().len(), PROVIDER_PRESETS.len() + 2);
     }
 
     #[test]

@@ -377,9 +377,10 @@ pub fn present(
     ui::auto_row(&root)?;
     ui::auto_row(&root)?;
     ui::star_row(&root)?;
-    // M4-E: the composer needs room for the recipient fields; below this
-    // width the header controls would clip.
-    root.cast::<IFrameworkElement>()?.SetMinWidth(720.0)?;
+    // M4-E: keep the recipient fields usable, but do not force a width the
+    // user cannot provide on a snapped or small display. The action bar wraps
+    // into the available space instead.
+    root.cast::<IFrameworkElement>()?.SetMinWidth(520.0)?;
 
     // M4-E: the title gets its own row so the action bar can stay compact.
     let title = ui::heading2(&format!("New Message — {}", account.email))?;

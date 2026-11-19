@@ -41,7 +41,11 @@ const SEARCH_LIMIT: u32 = 200;
 const MAX_PAGE: u32 = 1_000;
 
 /// Responsive breakpoints (in CSS pixels, matching WinUI).
-const BREAKPOINT_MOBILE: f64 = 720.0;
+///
+/// A three-pane layout needs at least 200 px of sidebar + 300 px of list +
+/// 360 px of reader, plus paned handles. Collapsing below 900 px avoids the
+/// 720–860 px band where none of the panes could keep its minimum width.
+const BREAKPOINT_MOBILE: f64 = 900.0;
 const BREAKPOINT_TABLET: f64 = 1024.0;
 
 #[derive(Debug, Default, Clone)]
@@ -78,6 +82,8 @@ enum NavTarget {
 struct Widgets {
     window: adw::ApplicationWindow,
     title: adw::WindowTitle,
+    /// Folder sidebar toggle; hidden until an account exists.
+    sidebar_toggle: gtk::ToggleButton,
     stack: gtk::Stack,
     toast: adw::ToastOverlay,
     /// E15: hidden status role that mirrors toasts for screen readers.
@@ -88,6 +94,8 @@ struct Widgets {
     account_menu_button: gtk::MenuButton,
     compose_button: gtk::Button,
     empty_add: gtk::Button,
+    /// Header refresh button; hidden until an account exists.
+    sync_button: gtk::Button,
     /// First-run progress view: stage label and "Skip and open mail" link.
     progress_label: gtk::Label,
     progress_skip: gtk::Button,
@@ -98,6 +106,8 @@ struct Widgets {
     junk_button: gtk::Button,
     trash_button: gtk::Button,
     message_menu_button: gtk::MenuButton,
+    /// Enter/leave multi-select mode from the header bar.
+    select_button: gtk::Button,
     bulk_bar: gtk::Revealer,
     bulk_count: gtk::Label,
     bulk_read: gtk::Button,
@@ -146,8 +156,6 @@ struct Widgets {
     reply_all_button: gtk::Button,
     forward_button: gtk::Button,
     sync_status: gtk::Image,
-    /// Hamburger button for mobile responsive layout.
-    hamburger_button: gtk::Button,
     /// Back button for mobile navigation (reader -> message list).
     back_button: gtk::Button,
     /// Message list pane; hidden while the mobile reader is on screen.
@@ -303,6 +311,9 @@ pub struct MainWindow {
     /// Set while widgets are being updated from code; signal handlers ignore
     /// those changes so a refresh never re-enters itself.
     programmatic: Cell<bool>,
+    /// Multi-select mode: the bulk bar stays visible and selection has an
+    /// explicit Done action instead of lingering after a bulk operation.
+    selection_mode: Cell<bool>,
     search_generation: Cell<u64>,
     closed: Rc<Cell<bool>>,
     /// Identifies this window instance. Background fetches started by this
@@ -471,19 +482,12 @@ impl MainWindow {
         }
         header.pack_start(&sidebar_toggle);
 
-        // Hamburger button for mobile responsive layout
-        let hamburger_button = gtk::Button::builder()
-            .icon_name("open-menu-symbolic")
-            .tooltip_text("Menu")
-            .build();
-        hamburger_button.add_css_class("flat");
-        hamburger_button.set_visible(false); // Hidden by default, shown on mobile
-        {
-            // E15: icon-only buttons need an accessible name.
-            use gtk::accessible::Property;
-            hamburger_button.update_property(&[Property::Label("Menu")]);
-        }
-        header.pack_start(&hamburger_button);
+        let select_button = icon_button("edit-select-all-symbolic", "Select messages");
+        header.pack_start(&select_button);
+
+        // The folder toggle above is the only sidebar control. AdwOverlaySplitView
+        // supplies its own toggle when collapsed, so a second "Menu" button here
+        // would just duplicate the same action with a misleading label.
 
         // Back button for mobile navigation (message reader -> message list)
         let back_button = gtk::Button::builder()
@@ -518,15 +522,17 @@ impl MainWindow {
             sync_status.update_property(&[Property::Label("Sync status: Idle")]);
         }
 
-        // Search scope. E12: the control itself lives in the search popover
-        // (and the overflow menu at narrow widths); this toggle is the single
-        // source of truth and stays out of the header so search keeps room.
+        // Search scope. E12: expose the toggle in the header as well as the
+        // overflow menu, so switching between current-folder and all-mail
+        // search is discoverable. The icon keeps the header compact at the
+        // breakpoints where the search entry is narrow.
         let scope_button = gtk::ToggleButton::builder()
-            .label("Current folder")
-            .tooltip_text("Search scope: Current folder / All mail")
-            .visible(false)
+            .icon_name("folder-symbolic")
+            .tooltip_text("Search this folder only")
             .build();
         scope_button.add_css_class("flat");
+        scope_button.set_size_request(32, 32);
+        scope_button.update_property(&[Property::Label("Search this folder only")]);
 
         // Search history button
         let history_button = icon_button("view-history-symbolic", "Search history");
@@ -556,6 +562,7 @@ impl MainWindow {
         header.pack_end(&sync_button);
         header.pack_end(&sync_status);
         header.pack_end(&history_button);
+        header.pack_end(&scope_button);
         header.pack_end(&search);
         header.pack_end(&overflow_button);
 
@@ -624,6 +631,9 @@ impl MainWindow {
             .hexpand(true)
             .build();
         folders_label.add_css_class("heading");
+        // Styled as a heading; give screen readers the same structure.
+        folders_label.set_accessible_role(gtk::AccessibleRole::Heading);
+        folders_label.update_property(&[Property::Level(2)]);
         let new_folder_button = icon_button("list-add-symbolic", "New folder (Ctrl+Shift+N)");
         new_folder_button.set_action_name(Some("win.new-folder"));
         let folders_header = gtk::Box::new(gtk::Orientation::Horizontal, 6);
@@ -647,6 +657,8 @@ impl MainWindow {
         list_title.set_hexpand(true);
         list_title.set_ellipsize(pango::EllipsizeMode::End);
         list_title.add_css_class("heading");
+        list_title.set_accessible_role(gtk::AccessibleRole::Heading);
+        list_title.update_property(&[Property::Level(2)]);
         let list_header = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         list_header.set_margin_top(10);
         list_header.set_margin_bottom(10);
@@ -675,9 +687,6 @@ impl MainWindow {
         // Bulk action bar: revealed while rows are selected in the list.
         let bulk_count = gtk::Label::new(Some("0 selected"));
         bulk_count.add_css_class("dim-label");
-        let bulk_hint = gtk::Label::new(Some("Ctrl+A Select all · Esc Clear"));
-        bulk_hint.add_css_class("dim-label");
-        bulk_hint.add_css_class("caption");
         let bulk_read = icon_button("mail-mark-read-symbolic", "Mark selected as read");
         let bulk_unread = icon_button("mail-mark-unread-symbolic", "Mark selected as unread");
         let bulk_flag = icon_button("starred-symbolic", "Star selected");
@@ -685,14 +694,13 @@ impl MainWindow {
         let bulk_move = gtk::Button::with_label("Move…");
         bulk_move.add_css_class("flat");
         bulk_move.set_tooltip_text(Some("Move selected messages to a folder (Ctrl+M)"));
-        let bulk_clear = icon_button("edit-clear-symbolic", "Clear selection (Escape)");
+        let bulk_clear = icon_button("edit-clear-symbolic", "Done — clear selection (Escape)");
         let bulk_row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         bulk_row.set_margin_top(4);
         bulk_row.set_margin_bottom(4);
         bulk_row.set_margin_start(14);
         bulk_row.set_margin_end(8);
         bulk_row.append(&bulk_count);
-        bulk_row.append(&bulk_hint);
         let bulk_spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         bulk_spacer.set_hexpand(true);
         bulk_row.append(&bulk_spacer);
@@ -758,6 +766,8 @@ impl MainWindow {
         reader_subject.set_wrap(true);
         reader_subject.set_xalign(0.0);
         reader_subject.add_css_class("title-2");
+        reader_subject.set_accessible_role(gtk::AccessibleRole::Heading);
+        reader_subject.update_property(&[Property::Level(1)]);
 
         let reader_avatar = adw::Avatar::builder()
             .size(40)
@@ -814,13 +824,21 @@ impl MainWindow {
         remote_dismiss.update_property(&[gtk::accessible::Property::Label(
             "Dismiss remote content prompt",
         )]);
-        let remote_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        // Two rows: the explanation wraps on its own, and the actions below
+        // wrap into additional lines instead of clipping a narrow reader.
+        let remote_actions = gtk::FlowBox::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .row_spacing(4)
+            .column_spacing(6)
+            .build();
+        remote_actions.append(&remote_once);
+        remote_actions.append(&remote_trust);
+        remote_actions.append(&remote_manage);
+        remote_actions.append(&remote_dismiss);
+        let remote_row = gtk::Box::new(gtk::Orientation::Vertical, 4);
         remote_row.add_css_class("remote-banner");
         remote_row.append(&remote_text);
-        remote_row.append(&remote_once);
-        remote_row.append(&remote_trust);
-        remote_row.append(&remote_manage);
-        remote_row.append(&remote_dismiss);
+        remote_row.append(&remote_actions);
         let remote_panel = gtk::Revealer::builder()
             .transition_type(gtk::RevealerTransitionType::SlideDown)
             .reveal_child(false)
@@ -896,13 +914,15 @@ impl MainWindow {
         reader_from_row.append(&reader_from);
         reader_from.set_hexpand(true);
 
-        reader_content.append(&reader_actions);
         reader_content.append(&reader_subject);
         reader_content.append(&reader_from_row);
         reader_content.append(&reader_to);
         reader_content.append(&reader_cc);
         reader_content.append(&reader_date);
         reader_content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        // Actions belong below the message header: read who it is from before
+        // being invited to act on it.
+        reader_content.append(&reader_actions);
         reader_content.append(&remote_panel);
         reader_content.append(&reader_attachments);
         reader_content.append(&reader_find_revealer);
@@ -958,44 +978,16 @@ impl MainWindow {
             .build();
 
         // ------------------------------------------------------- empty state
-        // Onboarding card: one primary action, a short explanation of what
-        // syncs, and links to shortcuts and the docs (C1).
+        // Onboarding card: one primary action and nothing else (C1).
         let empty_add = gtk::Button::with_label("Add Account…");
         empty_add.add_css_class("suggested-action");
         empty_add.add_css_class("pill");
         empty_add.set_halign(gtk::Align::Center);
-        let what_syncs = gtk::Label::builder()
-            .label(
-                "What syncs\n\
-                 • Your Inbox and folders\n\
-                 • An offline cache, so you can read without a connection\n\
-                 • Passwords in your system keyring",
-            )
-            .wrap(true)
-            .xalign(0.0)
-            .build();
-        what_syncs.add_css_class("caption");
-        let shortcuts_link = gtk::Button::with_label("Keyboard shortcuts (F1)");
-        shortcuts_link.add_css_class("flat");
-        shortcuts_link.add_css_class("link");
-        shortcuts_link.set_action_name(Some("win.show-help-overlay"));
-        let docs_link =
-            gtk::LinkButton::with_label("Read the docs", "https://github.com/ibro-3/mailin#readme");
-        docs_link.add_css_class("flat");
-        let welcome_links = gtk::Box::new(gtk::Orientation::Horizontal, 16);
-        welcome_links.set_halign(gtk::Align::Center);
-        welcome_links.append(&shortcuts_link);
-        welcome_links.append(&docs_link);
-        let welcome_details = gtk::Box::new(gtk::Orientation::Vertical, 14);
-        welcome_details.set_halign(gtk::Align::Center);
-        welcome_details.append(&what_syncs);
-        welcome_details.append(&empty_add);
-        welcome_details.append(&welcome_links);
         let empty_page = adw::StatusPage::builder()
             .icon_name("mail-unread-symbolic")
             .title("Welcome to Mailin")
             .description("Add a mail account to read and send mail.")
-            .child(&welcome_details)
+            .child(&empty_add)
             .build();
 
         // First-account progress view. The stage label advances as the engine
@@ -1058,6 +1050,7 @@ impl MainWindow {
             folders: RefCell::new(Vec::new()),
             messages: RefCell::new(Vec::new()),
             programmatic: Cell::new(false),
+            selection_mode: Cell::new(false),
             search_generation: Cell::new(0),
             closed: Rc::new(Cell::new(false)),
             window_id: Cell::new(NEXT_WINDOW_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)),
@@ -1088,6 +1081,7 @@ impl MainWindow {
             widgets: Widgets {
                 window,
                 title,
+                sidebar_toggle,
                 stack,
                 toast,
                 live_region,
@@ -1097,6 +1091,7 @@ impl MainWindow {
                 account_menu_button,
                 compose_button,
                 empty_add,
+                sync_button,
                 progress_label,
                 progress_skip,
                 folder_list,
@@ -1106,6 +1101,7 @@ impl MainWindow {
                 junk_button,
                 trash_button,
                 message_menu_button,
+                select_button,
                 bulk_bar,
                 bulk_count,
                 bulk_read,
@@ -1151,7 +1147,6 @@ impl MainWindow {
                 reply_all_button,
                 forward_button,
                 sync_status,
-                hamburger_button,
                 back_button,
                 list_pane,
                 split,
@@ -1374,18 +1369,17 @@ impl MainWindow {
                 selection.is_mobile = is_mobile;
                 drop(selection);
 
-                this.widgets
-                    .hamburger_button
-                    .set_visible(is_mobile || is_tablet);
-
-                this.widgets.scope_button.set_visible(false);
-                this.widgets.history_button.set_visible(is_desktop);
+                // Search scope stays visible in the header at every width;
+                // update_account_chrome only hides it when there is no mail.
                 this.widgets.overflow_button.set_visible(true);
                 // E16: at 640×480 (and 200% zoom) the search entry keeps a
                 // usable width without pushing the header past the edge.
                 this.widgets
                     .search
                     .set_width_chars(if is_desktop { 18 } else { 12 });
+                // Header visibility also depends on whether any account
+                // exists, so keep it in one place for both triggers.
+                this.update_account_chrome();
 
                 if is_mobile {
                     this.widgets.split.set_collapsed(true);
@@ -1603,22 +1597,17 @@ impl MainWindow {
             move |_| Self::move_selected(&this)
         });
         this.widgets.bulk_clear.connect_clicked({
-            let list_box = this.widgets.message_list.clone();
-            move |_| list_box.unselect_all()
+            let this = Rc::clone(this);
+            move |_| this.exit_selection_mode()
+        });
+        this.widgets.select_button.connect_clicked({
+            let this = Rc::clone(this);
+            move |_| this.toggle_selection_mode()
         });
 
         // The message menu is rebuilt whenever the view switches between
         // the outbox and the message list: it cannot hide a section.
         this.rebuild_message_menu();
-
-        // Hamburger button click handler (mobile sidebar toggle)
-        this.widgets.hamburger_button.connect_clicked({
-            let this = Rc::clone(this);
-            move |_| {
-                let split = &this.widgets.split;
-                split.set_show_sidebar(!split.shows_sidebar());
-            }
-        });
 
         // Back button click handler (mobile navigation: reader -> message list)
         this.widgets.back_button.connect_clicked({
@@ -1764,10 +1753,11 @@ impl MainWindow {
         // navigation from an empty selection are handled here.
         let list_key_controller = gtk::EventControllerKey::new();
         list_key_controller.connect_key_pressed({
+            let this = Rc::clone(this);
             let list_box = this.widgets.message_list.clone();
             move |_, keyval, _, state| {
                 if keyval == Key::Escape {
-                    list_box.unselect_all();
+                    this.exit_selection_mode();
                     glib::Propagation::Stop
                 } else if keyval == Key::space && !state.contains(ModifierType::CONTROL_MASK) {
                     if let Some(row) = list_box.selected_row() {
@@ -2029,10 +2019,20 @@ impl MainWindow {
         });
         this.widgets.window.add_action(&search_history_action);
 
-        // Keep the checkable overflow item in step with the toolbar toggle.
+        // Keep the checkable overflow item in step with the toolbar toggle,
+        // and make the button's own state visible to sighted and screen-reader
+        // users alike (icon state alone is not enough).
         this.widgets.scope_button.connect_toggled({
             let this = Rc::clone(this);
             move |button| {
+                let (label, icon) = if button.is_active() {
+                    ("Search all mail", "mail-unread-symbolic")
+                } else {
+                    ("Search this folder only", "folder-symbolic")
+                };
+                button.set_tooltip_text(Some(label));
+                button.set_icon_name(icon);
+                button.update_property(&[Property::Label(label)]);
                 if let Some(action) = this.widgets.window.lookup_action("search-all-mail")
                     && let Some(action) = action.downcast_ref::<gio::SimpleAction>()
                 {
@@ -2583,6 +2583,7 @@ impl MainWindow {
         }
         self.programmatic.set(false);
         *self.accounts.borrow_mut() = accounts;
+        self.update_account_chrome();
         // Seed the per-account status map so the header chip is accurate
         // from the start, not only after the first sync event. The engine
         // keeps the last known status in memory, so this is cheap.
@@ -2698,6 +2699,45 @@ impl MainWindow {
         self.update_account_menu_enabled();
     }
 
+    /// The welcome view has nothing to search, compose, refresh or report on.
+    /// Keep the mail-only header controls out of it, and stop the matching
+    /// actions (including keyboard shortcuts and overflow-menu items) from
+    /// doing anything until an account exists.
+    fn update_account_chrome(&self) {
+        let has_accounts = !self.accounts.borrow().is_empty();
+        let window_width = self.selection.borrow().window_width;
+        let widgets = &self.widgets;
+        let is_desktop = window_width >= BREAKPOINT_TABLET;
+
+        widgets.sidebar_toggle.set_visible(has_accounts);
+        widgets.select_button.set_visible(has_accounts);
+        widgets.compose_button.set_visible(has_accounts);
+        widgets.search.set_visible(has_accounts);
+        widgets.scope_button.set_visible(has_accounts);
+        widgets
+            .history_button
+            .set_visible(has_accounts && is_desktop);
+        widgets.sync_button.set_visible(has_accounts);
+        widgets.sync_status.set_visible(has_accounts);
+        if !has_accounts {
+            widgets.back_button.set_visible(false);
+        }
+
+        for name in [
+            "compose",
+            "sync",
+            "search",
+            "search-all-mail",
+            "search-history",
+        ] {
+            if let Some(action) = widgets.window.lookup_action(name)
+                && let Ok(simple) = action.downcast::<gio::SimpleAction>()
+            {
+                simple.set_enabled(has_accounts);
+            }
+        }
+    }
+
     /// Grey out the account-menu edit/remove actions when there is no
     /// account to target (the unified inbox, or zero accounts).
     fn update_account_menu_enabled(&self) {
@@ -2802,31 +2842,53 @@ impl MainWindow {
             sync_status.remove_css_class(class);
         }
 
-        let (css_class, summary): (&str, String) = if !problems.is_empty() {
+        // The icon differs per state as well as the color, so status is not
+        // communicated by color alone (GNOME HIG: redundant coding).
+        let (css_class, icon, summary): (&str, &str, String) = if !problems.is_empty() {
             if saw_error {
                 (
                     "sync-status-error",
+                    "dialog-warning-symbolic",
                     format!("Sync problem: {}", problems.join(", ")),
                 )
             } else {
                 (
                     "sync-status-offline",
+                    "network-offline-symbolic",
                     format!("Offline: {}", problems.join(", ")),
                 )
             }
         } else {
             match selected_status.unwrap_or(SyncStatus::Idle) {
-                SyncStatus::Idle => ("sync-status-idle", "Sync status: Idle".to_string()),
-                SyncStatus::Syncing => ("sync-status-syncing", "Sync status: Syncing…".to_string()),
+                SyncStatus::Idle => (
+                    "sync-status-idle",
+                    "network-idle-symbolic",
+                    "Sync status: Idle".to_string(),
+                ),
+                SyncStatus::Syncing => (
+                    "sync-status-syncing",
+                    "network-transmit-receive-symbolic",
+                    "Sync status: Syncing…".to_string(),
+                ),
                 SyncStatus::Connected => (
                     "sync-status-connected",
+                    "network-transmit-symbolic",
                     "Sync status: Connected".to_string(),
                 ),
-                SyncStatus::Offline => ("sync-status-offline", "Sync status: Offline".to_string()),
-                SyncStatus::Error => ("sync-status-error", "Sync status: Error".to_string()),
+                SyncStatus::Offline => (
+                    "sync-status-offline",
+                    "network-offline-symbolic",
+                    "Sync status: Offline".to_string(),
+                ),
+                SyncStatus::Error => (
+                    "sync-status-error",
+                    "dialog-warning-symbolic",
+                    "Sync status: Error".to_string(),
+                ),
             }
         };
         sync_status.add_css_class(css_class);
+        sync_status.set_icon_name(Some(icon));
         let detailed = match selected.and_then(|id| self.app.engine.last_sync_at(&id)) {
             Some(at) => format!(
                 "{summary} · Last synced {}",
@@ -5025,6 +5087,23 @@ impl MainWindow {
         });
     }
 
+    /// Enter or leave multi-select mode. Leaving clears the selection so the
+    /// bulk bar does not linger after the user is done with it.
+    fn toggle_selection_mode(&self) {
+        let mode = !self.selection_mode.get();
+        self.selection_mode.set(mode);
+        if !mode {
+            self.widgets.message_list.unselect_all();
+        }
+        self.update_bulk_bar();
+    }
+
+    fn exit_selection_mode(&self) {
+        self.selection_mode.set(false);
+        self.widgets.message_list.unselect_all();
+        self.update_bulk_bar();
+    }
+
     /// Show or hide the bulk action bar for the current selection.
     fn update_bulk_bar(&self) {
         if self.programmatic.get() {
@@ -5038,7 +5117,9 @@ impl MainWindow {
         self.widgets
             .bulk_count
             .set_text(&format!("{count} selected"));
-        self.widgets.bulk_bar.set_reveal_child(count > 0);
+        self.widgets
+            .bulk_bar
+            .set_reveal_child(self.selection_mode.get() || count > 0);
     }
 
     fn archive_selected(&self) {

@@ -248,9 +248,15 @@ The account wizard validates the form before it touches the store, writes the
 IMAP/SMTP settings to `accounts.settings_json`, and stores the password through
 `CredentialsStore`. It prefills server fields from a small provider table and
 falls back to the conventional `imap.<domain>` / `smtp.<domain>` names; a field
-the user edited is never overwritten. Saving an account triggers
-`Engine::sync_account`, so folders appear as soon as the first connection
-succeeds.
+the user edited is never overwritten. When the user picks a named provider or
+types an address at a recognized domain, setup is a single step: the server
+summary is shown with an **Edit** link for overrides, and the primary action
+saves immediately. Unknown providers keep the two-step GTK flow with a
+dedicated server page. Wizard-specific password guidance and an explicit
+**Use OAuth2** switch are shown for providers where password authentication is
+unsupported; the authentication method is never changed automatically. Saving
+an account triggers `Engine::sync_account`, so folders appear as soon as the
+first connection succeeds.
 
 Keyboard shortcuts: `Ctrl+F` search, `F5` synchronize, `Ctrl+Shift+A` add an
 account. Search is debounced and runs against the FTS index; clearing it returns
@@ -325,7 +331,9 @@ project or a XAML compiler:
   attachments and reply/reply-all/forward actions.
 - `account_dialog.rs` mirrors the GTK wizard: identity, IMAP and SMTP fields,
   provider suggestions that never overwrite edited fields, the same validation,
-  and a stable account id across retry attempts.
+  and a stable account id across retry attempts. Server settings are behind a
+  disclosure button in Add mode; advanced sections (signature, trusted senders,
+  contacts, poll override) are shown only when editing an account.
 - `compose.rs` builds new messages, replies, replies-all and forwards, attaches
   files up to 50 MB and queues them through `Engine::queue_and_send`.
 - `platform.rs` uses the Win32 common open/save dialogs because the WinRT

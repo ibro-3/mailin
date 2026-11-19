@@ -18,11 +18,11 @@ use mailin_core::{
     html,
 };
 use mailin_winui_sys::{
-    Application, AutomationProperties, Button, CheckBox, ComboBox, ContentDialog,
-    ContentDialogButton, DispatcherQueue, FrameworkElement, Grid, GridUnitType, IControl,
-    IFrameworkElement, IPanel, IToggleButton, IUIElement, IXmlNodeSerializer, KeyboardAccelerator,
-    MenuFlyout, MenuFlyoutItem, Orientation, ResourceDictionary, ScrollViewer, StackPanel,
-    TextBlock, TextBox, ToastNotification, ToastNotificationManager, ToggleButton,
+    Application, AutomationProperties, Button, CheckBox, ColumnDefinition, ComboBox, ContentDialog,
+    ContentDialogButton, DispatcherQueue, FrameworkElement, Grid, GridLength, GridUnitType,
+    IControl, IFrameworkElement, IPanel, IToggleButton, IUIElement, IXmlNodeSerializer,
+    KeyboardAccelerator, MenuFlyout, MenuFlyoutItem, Orientation, ResourceDictionary, ScrollViewer,
+    StackPanel, TextBlock, TextBox, ToastNotification, ToastNotificationManager, ToggleButton,
     VerticalAlignment, VirtualKey, VirtualKeyModifiers, WebView2, Window, XamlRoot,
 };
 use tokio::sync::broadcast;
@@ -42,12 +42,8 @@ const SEARCH_LIMIT: u32 = 200;
 const MAX_PAGE: u32 = 1_000;
 const EVENT_POLL_MILLIS: i64 = 200;
 
-/// Responsive breakpoints (in effective pixels).
-/// Minimum usable window size. Below this the toolbar and reader clip, even
-/// before DPI scaling; the size handler clamps the window back to these values.
-const MIN_WINDOW_WIDTH: f32 = 640.0;
-const MIN_WINDOW_HEIGHT: f32 = 480.0;
-
+/// Responsive breakpoints (in effective pixels). The window follows the user's
+/// size and snap layout; the layout adapts below these thresholds.
 const BREAKPOINT_MOBILE: f64 = 720.0;
 const BREAKPOINT_TABLET: f64 = 1024.0;
 const MIN_SIDEBAR_WIDTH: f64 = 200.0;
@@ -120,11 +116,13 @@ struct Widgets {
     /// Root element whose requested theme follows the saved preference.
     theme_root: mailin_winui_sys::FrameworkElement,
     title: TextBlock,
-    banner_row: StackPanel,
+    banner_row: Grid,
     banner: TextBlock,
     banner_details: Button,
     banner_retry: Button,
     account_combo: ComboBox,
+    /// Account switcher kept in the folder pane for compact toolbars.
+    sidebar_account_combo: ComboBox,
     add_account: Button,
     edit_account: Button,
     compose: Button,
@@ -138,6 +136,16 @@ struct Widgets {
     welcome: StackPanel,
     welcome_add: Button,
     mail: Grid,
+    /// Panes and columns that make up the responsive three-pane/single-pane
+    /// layout; kept here so selection changes can re-apply the layout.
+    sidebar_pane: StackPanel,
+    list_pane: Grid,
+    reader_host: Grid,
+    sidebar_column: ColumnDefinition,
+    list_column: ColumnDefinition,
+    reader_column: ColumnDefinition,
+    /// Back button of the narrow-window reader.
+    back_button: Button,
     folder_list: StackPanel,
     folder_status_panel: StackPanel,
     folder_empty: TextBlock,
@@ -146,9 +154,11 @@ struct Widgets {
     list_title: TextBlock,
     /// Small "Updating…" cue so a cached list stays visible during refresh.
     list_updating: TextBlock,
-    bulk_bar: StackPanel,
+    bulk_bar: Grid,
     bulk_count: TextBlock,
     bulk_actions: ComboBox,
+    /// Enter/leave multi-select mode from the list header.
+    select_button: Button,
     message_scroll: ScrollViewer,
     message_list: StackPanel,
     message_empty_panel: StackPanel,
@@ -196,7 +206,7 @@ struct Widgets {
     /// Sync status indicator (colored dot + text)
     sync_status: TextBlock,
     /// Undo banner for move operations (shown for 5 seconds after a move)
-    undo_banner: StackPanel,
+    undo_banner: Grid,
     undo_button: Button,
     /// Keyboard shortcuts help window (created on demand)
     shortcuts_window: std::cell::RefCell<Option<ContentDialog>>,
@@ -225,6 +235,17 @@ pub struct MainWindow {
     undo_followup: std::rc::Rc<std::cell::RefCell<UndoFollowup>>,
     /// The auto-hide timer for the undo banner; exactly one at a time.
     undo_timer: std::rc::Rc<std::cell::RefCell<Option<mailin_winui_sys::DispatcherQueueTimer>>>,
+    /// True while the main toolbar is in compact mode (narrow window).
+    compact_toolbar: Rc<Cell<bool>>,
+    /// Mirrored from the account list for the responsive layout handler.
+    has_accounts: Rc<Cell<bool>>,
+    /// Last known window width; the pane layout adapts to it on every change.
+    window_width: Rc<Cell<f64>>,
+    /// Whether the narrow-window folder overlay is open.
+    sidebar_open: Rc<Cell<bool>>,
+    /// Whether a message is open; shared with the responsive handlers so the
+    /// hamburger can re-apply the single-pane layout after toggling folders.
+    reader_open: Rc<Cell<bool>>,
     events: ui::Revokers,
     folder_events: ui::Revokers,
     message_events: ui::Revokers,
@@ -261,6 +282,9 @@ pub struct MainWindow {
     actions_by_id: std::cell::RefCell<HashMap<MessageId, StackPanel>>,
     /// Whether the find bar of the reader is open.
     find_open: std::cell::Cell<bool>,
+    /// Multi-select mode. Row checkboxes are only shown while this is on, so
+    /// the default list does not double the tab stops on every message.
+    selection_mode: std::cell::Cell<bool>,
     /// Accounts with a sync running; the Sync button stays disabled while
     /// the set is not empty.
     syncing_accounts: std::cell::RefCell<std::collections::HashSet<AccountId>>,
@@ -914,6 +938,7 @@ impl MainWindow {
         self.update_title();
         self.update_account_menu_enabled();
         self.update_sync_status_chip();
+        self.show_reader_empty();
         self.refresh_folders();
     }
 
@@ -934,30 +959,25 @@ impl MainWindow {
         let still_unified = was_unified && show_unified;
 
         self.programmatic.store(true, Ordering::Relaxed);
-        let _ = ui::clear_items(&self.widgets.account_combo);
-        if show_unified {
-            let _ = ui::add_combo_item(&self.widgets.account_combo, "All Accounts (Unified Inbox)");
-        }
-        for account in &accounts {
-            let _ = ui::add_combo_item(
-                &self.widgets.account_combo,
-                &format!("{} <{}>", account.display_name, account.email),
-            );
-        }
-        if still_unified {
-            ui::select_index(&self.widgets.account_combo, 0);
-        } else if let Some(index) =
-            keep.and_then(|id| accounts.iter().position(|account| account.id == id))
-        {
-            ui::select_index(
-                &self.widgets.account_combo,
-                index + usize::from(show_unified),
-            );
-        }
+        self.fill_account_combo(
+            &self.widgets.account_combo,
+            &accounts,
+            show_unified,
+            still_unified,
+            keep,
+        );
+        self.fill_account_combo(
+            &self.widgets.sidebar_account_combo,
+            &accounts,
+            show_unified,
+            still_unified,
+            keep,
+        );
         self.programmatic.store(false, Ordering::Relaxed);
 
         self.state().accounts = accounts;
         self.update_sync_status_chip();
+        self.update_account_controls();
         let empty = self.state().accounts.is_empty();
         if empty {
             {
@@ -1039,6 +1059,7 @@ impl MainWindow {
         self.update_title();
         self.update_account_menu_enabled();
         self.update_sync_status_chip();
+        self.show_reader_empty();
         self.refresh_folders();
     }
 
@@ -1198,6 +1219,74 @@ impl MainWindow {
         };
         let _ = self.widgets.list_updating.SetText(&cue);
         let _ = ui::set_visible(&self.widgets.list_updating, updating);
+    }
+
+    /// Keep the mail-only toolbar controls out of the welcome screen. There
+    /// is nothing to search, compose, refresh, switch or report on yet.
+    fn update_account_controls(&self) {
+        let has_accounts = !self.state().accounts.is_empty();
+        self.has_accounts.set(has_accounts);
+        let show_header_switcher = has_accounts && !self.compact_toolbar.get();
+        let _ = ui::set_visible(&self.widgets.account_combo, show_header_switcher);
+        let _ = ui::set_visible(&self.widgets.sidebar_account_combo, has_accounts);
+        let _ = ui::set_visible(&self.widgets.edit_account, has_accounts);
+        let _ = ui::set_visible(&self.widgets.compose, has_accounts);
+        let _ = ui::set_visible(&self.widgets.sync, has_accounts);
+        let _ = ui::set_visible(&self.widgets.sync_status, show_header_switcher);
+        let _ = ui::set_visible(&self.widgets.search, has_accounts);
+        let _ = ui::set_visible(&self.widgets.search_button, has_accounts);
+        // The search box shrinks in compact mode so the toolbar fits at
+        // 640 px and at 200% text scaling.
+        if let Ok(element) = self.widgets.search.cast::<FrameworkElement>() {
+            let _ = element.SetWidth(if self.compact_toolbar.get() {
+                120.0
+            } else {
+                220.0
+            });
+        }
+    }
+
+    /// Fill either account switcher with the same items and selection.
+    fn fill_account_combo(
+        &self,
+        combo: &ComboBox,
+        accounts: &[Account],
+        show_unified: bool,
+        still_unified: bool,
+        keep: Option<AccountId>,
+    ) {
+        let _ = ui::clear_items(combo);
+        if show_unified {
+            let _ = ui::add_combo_item(combo, "All Accounts (Unified Inbox)");
+        }
+        for account in accounts {
+            let _ = ui::add_combo_item(
+                combo,
+                &format!("{} <{}>", account.display_name, account.email),
+            );
+        }
+        if still_unified {
+            ui::select_index(combo, 0);
+        } else if let Some(index) =
+            keep.and_then(|id| accounts.iter().position(|account| account.id == id))
+        {
+            ui::select_index(combo, index + usize::from(show_unified));
+        }
+    }
+
+    /// Shared handler for the header and folder-pane account switchers.
+    fn account_combo_selected(self: &Rc<Self>, index: usize) {
+        if self.programmatic.load(Ordering::Relaxed) {
+            return;
+        }
+        if index == 0 && self.unified_inbox_visible() {
+            self.enter_unified_inbox();
+            return;
+        }
+        let account_index = index - usize::from(self.unified_inbox_visible());
+        if let Some(account) = self.state().accounts.get(account_index) {
+            self.select_account(account.id);
+        }
     }
 
     /// Editing an account needs a single selected account: the unified inbox
@@ -1369,6 +1458,8 @@ impl MainWindow {
         }
         let _ = self.widgets.search.SetText("");
         let _ = self.widgets.list_title.SetText(&folder_title(&folder));
+        // Rebuild the folder rows so the selected folder gets its tint.
+        self.refresh_folders();
         self.show_reader_empty();
         self.refresh_messages();
         if !is_outbox && !folder.id.is_virtual_ui() {
@@ -1700,9 +1791,14 @@ impl MainWindow {
         for message in &messages {
             let ticked = selected.contains(&message.id);
             let density = self.app.config().ui.message_list_density;
-            if let Ok((row, button, checkbox, actions_bar, chevron)) =
-                message_row(message, now, density, ticked, false)
-            {
+            if let Ok((row, button, checkbox, actions_bar, chevron)) = message_row(
+                message,
+                now,
+                density,
+                ticked,
+                false,
+                self.selection_mode.get(),
+            ) {
                 // The flat view does not expand threads: the control only
                 // says that the row is a thread root.
                 if let Some(chevron) = &chevron {
@@ -1825,7 +1921,7 @@ impl MainWindow {
         if let Some(focus) = self.state().focus {
             self.style_focused_row(focus, true);
         }
-        self.update_bulk_bar();
+        self.apply_selection_mode();
     }
 
     /// Show messages with threaded/conversation view.
@@ -1918,9 +2014,14 @@ impl MainWindow {
                 .or(message.message_id.as_ref())
                 .cloned();
             let thread_expanded = root_key.as_ref().is_some_and(|key| expanded.contains(key));
-            if let Ok((row, button, checkbox, actions_bar, chevron)) =
-                message_row(message, now, density, ticked, thread_expanded)
-            {
+            if let Ok((row, button, checkbox, actions_bar, chevron)) = message_row(
+                message,
+                now,
+                density,
+                ticked,
+                thread_expanded,
+                self.selection_mode.get(),
+            ) {
                 // The chevron expands and collapses the thread.
                 if let Some(chevron) = &chevron
                     && let Some(key) = root_key
@@ -2060,7 +2161,7 @@ impl MainWindow {
         if let Some(focus) = self.state().focus {
             self.style_focused_row(focus, true);
         }
-        self.update_bulk_bar();
+        self.apply_selection_mode();
     }
 
     fn clear_messages(self: &Rc<Self>) {
@@ -2184,8 +2285,15 @@ impl MainWindow {
                 state.remote_allowed = None;
             }
         }
+        // On a narrow window the reader replaces the list, so close the
+        // folder overlay too and give the message the whole width.
+        if self.window_width.get() < BREAKPOINT_MOBILE {
+            self.sidebar_open.set(false);
+        }
         let _ = ui::set_visible(&self.widgets.reader_empty, false);
         let _ = ui::set_visible(&self.widgets.reader_content, true);
+        self.reader_open.set(true);
+        self.apply_pane_layout();
         self.pgp_shown.store(false, Ordering::Relaxed);
         self.render_headers(&message);
         self.render_attachments(message.id);
@@ -2805,7 +2913,7 @@ impl MainWindow {
             && let Ok(download_all_row) = ui::stack(Orientation::Horizontal, 8.0)
         {
             let build_download_all = || -> anyhow::Result<()> {
-                ui::padding(&download_all_row, 4.0, 4.0, 4.0, 4.0)?;
+                ui::margin_all(&download_all_row, 4.0)?;
                 let download_all = ui::button(
                     "Download all",
                     Some("Download all"),
@@ -2844,13 +2952,19 @@ impl MainWindow {
         self: &Rc<Self>,
         message_id: MessageId,
         attachment: AttachmentMeta,
-    ) -> Result<StackPanel> {
+    ) -> Result<Grid> {
         let is_image = attachment.mime_type.starts_with("image/");
         let is_pdf = attachment.mime_type == "application/pdf";
         let is_large = attachment.size.map(|s| s > 40_000_000).unwrap_or(false);
 
-        let row = ui::stack(Orientation::Horizontal, 8.0)?;
-        ui::padding(&row, 4.0, 4.0, 4.0, 4.0)?;
+        let row = ui::grid_row(&[
+            (GridUnitType::Auto, 0.0),
+            (GridUnitType::Star, 1.0),
+            (GridUnitType::Auto, 0.0),
+            (GridUnitType::Auto, 0.0),
+            (GridUnitType::Auto, 0.0),
+        ])?;
+        ui::margin_all(&row, 4.0)?;
 
         // Preview for images and PDFs
         if (is_image || is_pdf)
@@ -2860,7 +2974,7 @@ impl MainWindow {
         }
 
         let name = ui::text(&attachment.display_name())?;
-        ui::stretch_horizontal(&name)?;
+        ui::set_column(&name, 1)?;
         ui::append(&row, &name)?;
 
         if let Some(size) = attachment.size {
@@ -2870,6 +2984,7 @@ impl MainWindow {
                 let _ = size_block
                     .SetForeground(&ui::solid_brush(design_tokens::Colors::default().error)?);
             }
+            ui::set_column(&size_block, 2)?;
             ui::append(&row, &size_block)?;
         }
 
@@ -2877,6 +2992,7 @@ impl MainWindow {
             let warning = ui::text("⚠ Large file")?;
             let _ =
                 warning.SetForeground(&ui::solid_brush(design_tokens::Colors::default().error)?);
+            ui::set_column(&warning, 3)?;
             ui::append(&row, &warning)?;
         }
 
@@ -2891,6 +3007,7 @@ impl MainWindow {
             this.save_attachment(message_id, attachment.clone())
         })?;
         self.attachment_events.keep(revoker);
+        ui::set_column(&save, 4)?;
         ui::append(&row, &save)?;
         Ok(row)
     }
@@ -3136,6 +3253,36 @@ impl MainWindow {
     fn show_reader_empty(&self) {
         let _ = ui::set_visible(&self.widgets.reader_empty, true);
         let _ = ui::set_visible(&self.widgets.reader_content, false);
+        self.reader_open.set(false);
+        self.apply_pane_layout();
+    }
+
+    /// Re-apply the single-pane/three-pane layout after a selection or resize.
+    fn apply_pane_layout(&self) {
+        let widgets = &self.widgets;
+        let width = self.window_width.get();
+        let _ = apply_pane_columns(
+            width < BREAKPOINT_MOBILE,
+            width < BREAKPOINT_TABLET,
+            self.reader_open.get(),
+            self.sidebar_open.get(),
+            &widgets.sidebar_pane,
+            &widgets.list_pane,
+            &widgets.reader_host,
+            &widgets.sidebar_column,
+            &widgets.list_column,
+            &widgets.reader_column,
+            &widgets.back_button,
+        );
+    }
+
+    /// Leaving the single-pane reader returns to the message list.
+    fn close_reader(self: &Rc<Self>) {
+        {
+            let mut state = self.state();
+            state.selection.message = None;
+        }
+        self.show_reader_empty();
     }
 
     fn selected_message(&self) -> Option<MessageHeader> {
@@ -3484,6 +3631,39 @@ impl MainWindow {
         self.update_bulk_bar();
     }
 
+    /// Show row checkboxes only in multi-select mode. Toggling the mode also
+    /// controls their tab stops, so the default list is not twice as long for
+    /// keyboard users.
+    fn apply_selection_mode(&self) {
+        let mode = self.selection_mode.get();
+        let _ = ui::set_button_label(
+            &self.widgets.select_button,
+            if mode { "Done" } else { "Select" },
+        );
+        let _ = ui::set_visible(&self.widgets.select_button, true);
+        for checkbox in self.checkboxes.borrow().iter() {
+            let _ = ui::set_visible(checkbox, mode);
+            if let Ok(element) = checkbox.cast::<IUIElement>() {
+                let _ = element.SetIsTabStop(mode);
+            }
+        }
+        self.update_bulk_bar();
+    }
+
+    fn toggle_selection_mode(self: &Rc<Self>) {
+        let mode = !self.selection_mode.get();
+        self.selection_mode.set(mode);
+        if !mode {
+            self.state().selected.clear();
+            for checkbox in self.checkboxes.borrow().iter() {
+                if let Ok(toggle) = checkbox.cast::<IToggleButton>() {
+                    let _ = toggle.SetIsChecked(Some(false));
+                }
+            }
+        }
+        self.apply_selection_mode();
+    }
+
     /// Show or hide the bulk action bar for the current selection.
     fn update_bulk_bar(&self) {
         let count = self.state().selected.len();
@@ -3491,7 +3671,7 @@ impl MainWindow {
             .widgets
             .bulk_count
             .SetText(&format!("{count} selected"));
-        let visible = count > 0;
+        let visible = count > 0 || self.selection_mode.get();
         let _ = ui::set_visible(&self.widgets.bulk_bar, visible);
         if !visible {
             // Park the dropdown on its placeholder so the next selection
@@ -4327,6 +4507,41 @@ impl MainWindow {
         let _ = shortcuts_dialog.ShowAsync();
     }
 
+    /// Show a small About dialog. Settings and shortcuts have their own
+    /// surfaces; this one gives the app menu a third, discoverable destination.
+    fn show_about(self: &Rc<Self>) {
+        let Ok(xaml_root) = ui::window_xaml_root(&self.widgets.window) else {
+            tracing::error!("could not get the window's XAML root");
+            return;
+        };
+        let build = || -> Result<()> {
+            let dialog = ContentDialog::new().context("could not create the about dialog")?;
+            dialog.SetTitle(&ui::text("About Mailin")?)?;
+            dialog.SetPrimaryButtonText("Close")?;
+            dialog.SetDefaultButton(ContentDialogButton::Primary)?;
+            ui::set_xaml_root(&dialog, &xaml_root)?;
+
+            let content = ui::stack(Orientation::Vertical, 8.0)?;
+            ui::append(&content, &ui::heading2("Mailin")?)?;
+            ui::append(
+                &content,
+                &ui::text("A native mail client for IMAP and SMTP.")?,
+            )?;
+            ui::append(
+                &content,
+                &ui::text(&format!("Version {}", env!("CARGO_PKG_VERSION")))?,
+            )?;
+            ui::append(&content, &ui::caption("MIT OR Apache-2.0")?)?;
+            ui::set_content(&dialog, &content)?;
+            self.keep_dialog(dialog.clone());
+            let _ = dialog.ShowAsync();
+            Ok(())
+        };
+        if let Err(error) = build() {
+            tracing::error!(%error, "could not show the about dialog");
+        }
+    }
+
     fn show_preferences(self: &Rc<Self>) {
         let xaml_root = match ui::window_xaml_root(&self.widgets.window) {
             Ok(root) => root,
@@ -4654,6 +4869,78 @@ fn inject_find_script(document: &str, nonce: &str) -> String {
     }
 }
 
+/// Apply the three-pane / single-pane layout for the current width.
+///
+/// Collapsing a child is not enough: a star column keeps its min width even
+/// when empty, so the hidden pane's column is set to zero. On narrow windows a
+/// message replaces the list instead of sitting beside a clipped list.
+#[allow(clippy::too_many_arguments)]
+fn apply_pane_columns(
+    narrow: bool,
+    compact: bool,
+    has_message: bool,
+    sidebar_open: bool,
+    sidebar_pane: &StackPanel,
+    list_pane: &Grid,
+    reader_host: &Grid,
+    sidebar_column: &ColumnDefinition,
+    list_column: &ColumnDefinition,
+    reader_column: &ColumnDefinition,
+    back_button: &Button,
+) -> Result<()> {
+    let star = |column: &ColumnDefinition, min: f64| -> Result<()> {
+        column.SetMinWidth(min)?;
+        column.SetWidth(GridLength {
+            value: 1.0,
+            grid_unit_type: GridUnitType::Star,
+        })?;
+        Ok(())
+    };
+    let zero = |column: &ColumnDefinition| -> Result<()> {
+        column.SetMinWidth(0.0)?;
+        column.SetWidth(GridLength {
+            value: 0.0,
+            grid_unit_type: GridUnitType::Pixel,
+        })?;
+        Ok(())
+    };
+
+    // Below the tablet breakpoint the folder pane is an overlay controlled by
+    // the hamburger, at any width. Above it the pane is always present.
+    let show_sidebar = compact && sidebar_open;
+    ui::set_visible(sidebar_pane, show_sidebar)?;
+    if show_sidebar {
+        star(sidebar_column, MIN_SIDEBAR_WIDTH)?;
+    } else {
+        zero(sidebar_column)?;
+    }
+
+    if narrow {
+        if has_message {
+            // Single-pane reader: list and sidebar give all the width to the
+            // message, and the toolbar gets a Back button.
+            ui::set_visible(list_pane, false)?;
+            ui::set_visible(reader_host, true)?;
+            zero(list_column)?;
+            star(reader_column, 0.0)?;
+            ui::set_visible(back_button, true)?;
+        } else {
+            ui::set_visible(list_pane, true)?;
+            ui::set_visible(reader_host, false)?;
+            star(list_column, 0.0)?;
+            zero(reader_column)?;
+            ui::set_visible(back_button, false)?;
+        }
+    } else {
+        ui::set_visible(list_pane, true)?;
+        ui::set_visible(reader_host, true)?;
+        ui::set_visible(back_button, false)?;
+        star(list_column, MIN_LIST_WIDTH)?;
+        star(reader_column, 0.0)?;
+    }
+    Ok(())
+}
+
 pub fn create(state: &Arc<AppState>) -> Result<Window> {
     install_control_resources()?;
 
@@ -4665,23 +4952,42 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
     design_tokens::apply_config_theme(state.config().ui.theme);
 
     let root = Grid::new().context("could not create the root grid")?;
+    // Four rows: toolbar, status banner, undo banner, mail host. The undo
+    // banner needs its own Auto row so revealing it pushes the mail panes
+    // down instead of drawing over them.
+    ui::auto_row(&root)?;
     ui::auto_row(&root)?;
     ui::auto_row(&root)?;
     ui::star_row(&root)?;
 
     // ----------------------------------------------------------- toolbar
-    let toolbar = ui::stack_sm(Orientation::Horizontal)?;
+    // Grid, not a StackPanel: the search box must stay at the right edge at
+    // every width, which a stretched spacer cannot do on a horizontal axis.
+    let toolbar = ui::grid_row(&[
+        (GridUnitType::Star, 1.0),
+        (GridUnitType::Auto, 0.0),
+        (GridUnitType::Auto, 0.0),
+        (GridUnitType::Auto, 0.0),
+    ])?;
     ui::margin_horizontal(&toolbar, 12.0)?;
     ui::margin_vertical(&toolbar, 8.0)?;
     let title = ui::heading("Mailin", Some(20.0), Some(700), Some(1))?;
     let account_combo = ui::combo(&[], 0, Some("Switch account"))?;
     ui::min_width(&account_combo, 220.0)?;
+    // Compact toolbars hide the header picker; this copy lives in the folder
+    // pane and is always available while accounts exist.
+    let sidebar_account_combo = ui::combo(&[], 0, Some("Switch account"))?;
+    ui::set_visible(&sidebar_account_combo, false)?;
 
     // Hamburger menu button (visible on mobile/tablet). Segoe Fluent glyph,
     // never a text character that could render as emoji.
     let hamburger = ui::icon_only_button(design_tokens::glyph::MENU, "Menu")?;
     ui::min_width(&hamburger, 40.0)?;
     ui::set_visible(&hamburger, false)?; // Hidden by default (desktop)
+    // Back out of the single-pane reader to the message list on narrow windows.
+    let back_button = ui::icon_only_button(design_tokens::glyph::CHEVRON_LEFT, "Back")?;
+    ui::min_width(&back_button, 40.0)?;
+    ui::set_visible(&back_button, false)?;
 
     let add_account = ui::icon_button(
         design_tokens::glyph::ADD,
@@ -4717,31 +5023,44 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
         &sync_status,
         mailin_winui_sys::AutomationLiveSetting::Polite,
     )?;
-    let spacer = ui::text("")?;
-    ui::stretch_horizontal(&spacer)?;
+    // The leading commands share the star column; the search controls keep
+    // their own Auto columns so they cannot be pushed off the toolbar.
+    let toolbar_commands = ui::stack_sm(Orientation::Horizontal)?;
+    ui::append(&toolbar_commands, &back_button)?;
+    ui::append(&toolbar_commands, &hamburger)?;
+    ui::append(&toolbar_commands, &title)?;
+    ui::append(&toolbar_commands, &account_combo)?;
+    ui::append(&toolbar_commands, &add_account)?;
+    ui::append(&toolbar_commands, &edit_account)?;
+    ui::append(&toolbar_commands, &compose)?;
+    ui::append(&toolbar_commands, &sync)?;
+    ui::append(&toolbar_commands, &sync_status)?;
+    ui::set_column(&toolbar_commands, 0)?;
+    ui::append(&toolbar, &toolbar_commands)?;
+
     let search = ui::text_box("Search mail", Some("Search mail"))?;
     ui::min_width(&search, 220.0)?;
     let search_button = ui::icon_only_button(design_tokens::glyph::SEARCH, "Search")?;
-
-    ui::append(&toolbar, &hamburger)?;
-    ui::append(&toolbar, &title)?;
-    ui::append(&toolbar, &account_combo)?;
-    ui::append(&toolbar, &add_account)?;
-    ui::append(&toolbar, &edit_account)?;
-    ui::append(&toolbar, &compose)?;
-    ui::append(&toolbar, &sync)?;
-    ui::append(&toolbar, &sync_status)?;
-    ui::append(&toolbar, &spacer)?;
+    // The app menu is the mouse-reachable path to Settings, Shortcuts and
+    // About; without it those surfaces are keyboard-only.
+    let more_button = ui::icon_only_button(design_tokens::glyph::MORE, "App menu")?;
+    ui::set_column(&search, 1)?;
     ui::append(&toolbar, &search)?;
+    ui::set_column(&search_button, 2)?;
     ui::append(&toolbar, &search_button)?;
+    ui::set_column(&more_button, 3)?;
+    ui::append(&toolbar, &more_button)?;
     ui::set_row(&toolbar, 0)?;
     ui::append(&root, &toolbar)?;
 
-    let banner_row = ui::stack_sm(Orientation::Horizontal)?;
+    let banner_row = ui::grid_row(&[
+        (GridUnitType::Star, 1.0),
+        (GridUnitType::Auto, 0.0),
+        (GridUnitType::Auto, 0.0),
+    ])?;
     ui::margin_horizontal(&banner_row, 12.0)?;
     ui::margin_vertical(&banner_row, 2.0)?;
     let banner = ui::text("")?;
-    ui::stretch_horizontal(&banner)?;
     // Live region so screen readers announce status changes (Archiving…, errors, etc.)
     AutomationProperties::SetLiveSetting(&banner, mailin_winui_sys::AutomationLiveSetting::Polite)?;
     ui::append(&banner_row, &banner)?;
@@ -4751,29 +5070,31 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
         Some("Show the full error text"),
     )?;
     ui::set_visible(&banner_details, false)?;
+    ui::set_column(&banner_details, 1)?;
     ui::append(&banner_row, &banner_details)?;
     let banner_retry = ui::button("Retry", Some("Retry sync"), Some("Try synchronizing again"))?;
     ui::set_visible(&banner_retry, false)?;
+    ui::set_column(&banner_retry, 2)?;
     ui::append(&banner_row, &banner_retry)?;
     ui::set_visible(&banner_row, false)?;
     ui::set_row(&banner_row, 1)?;
     ui::append(&root, &banner_row)?;
 
     // Undo banner for move operations (initially hidden)
-    let undo_banner = ui::stack_sm(Orientation::Horizontal)?;
+    let undo_banner = ui::grid_row(&[(GridUnitType::Star, 1.0), (GridUnitType::Auto, 0.0)])?;
     ui::margin_horizontal(&undo_banner, 12.0)?;
     ui::margin_vertical(&undo_banner, 8.0)?;
     ui::set_visible(&undo_banner, false)?;
     let undo_text = ui::text("Message moved")?;
-    ui::stretch_horizontal(&undo_text)?;
     ui::append(&undo_banner, &undo_text)?;
     let undo_button = ui::button(
         "Undo",
         Some("Undo move"),
         Some("Undo the last move operation"),
     )?;
+    ui::set_column(&undo_button, 1)?;
     ui::append(&undo_banner, &undo_button)?;
-    ui::set_row(&undo_banner, 2)?; // Will be shown in row 2, pushing content down
+    ui::set_row(&undo_banner, 2)?; // Auto row: revealing it pushes the mail panes down
     ui::append(&root, &undo_banner)?;
 
     // ------------------------------------------------------------- panes
@@ -4792,6 +5113,7 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
         Some("Add Account"),
         Some("Add a new mail account"),
     )?;
+    ui::accent_button(&welcome_add)?;
     ui::append(&welcome, &welcome_title)?;
     ui::append(&welcome, &welcome_body)?;
     ui::append(&welcome, &welcome_add)?;
@@ -4800,15 +5122,16 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
     let mail = Grid::new().context("could not create the mail layout")?;
     ui::star_row(&mail)?;
     // Responsive columns: sidebar (min 200, max 280), list (min 300), reader (star)
-    ui::star_column_min(&mail, MIN_SIDEBAR_WIDTH, 280.0)?;
-    ui::star_column_min(&mail, MIN_LIST_WIDTH, 0.0)?; // 0 = no max
-    ui::star_column(&mail)?;
+    let sidebar_column = ui::star_column_min(&mail, MIN_SIDEBAR_WIDTH, 280.0)?;
+    let list_column = ui::star_column_min(&mail, MIN_LIST_WIDTH, 0.0)?; // 0 = no max
+    let reader_column = ui::star_column(&mail)?;
     ui::set_visible(&mail, false)?;
     ui::append(&host, &mail)?;
 
     // ----------------------------------------------------------- folders
     let sidebar = ui::stack(Orientation::Vertical, 6.0)?;
     ui::margin(&sidebar, 10.0, 8.0, 6.0, 8.0)?;
+    ui::append(&sidebar, &sidebar_account_combo)?;
     let folder_heading = ui::subheading("Folders")?;
     ui::append(&sidebar, &folder_heading)?;
     let folder_status_panel = ui::stack(Orientation::Vertical, 8.0)?;
@@ -4837,14 +5160,20 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
     ui::star_row(&list_pane)?;
     ui::auto_row(&list_pane)?;
     ui::margin_md(&list_pane)?;
-    let list_header = ui::stack_sm(Orientation::Horizontal)?;
+    let list_header = ui::grid_row(&[
+        (GridUnitType::Star, 1.0),
+        (GridUnitType::Auto, 0.0),
+        (GridUnitType::Auto, 0.0),
+        (GridUnitType::Auto, 0.0),
+        (GridUnitType::Auto, 0.0),
+    ])?;
     ui::margin(&list_header, 6.0, 0.0, 6.0, 4.0)?;
     let list_title = ui::subheading("Messages")?;
-    ui::stretch_horizontal(&list_title)?;
     ui::append(&list_header, &list_title)?;
     let list_updating = ui::text("Updating…")?;
     ui::set_live_region(&list_updating)?;
     ui::set_visible(&list_updating, false)?;
+    ui::set_column(&list_updating, 1)?;
     ui::append(&list_header, &list_updating)?;
     let search_scope = ui::combo(
         &["This folder", "All mail"],
@@ -4853,22 +5182,24 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
     )?;
     ui::min_width(&search_scope, 110.0)?;
     ui::set_visible(&search_scope, false)?;
+    ui::set_column(&search_scope, 2)?;
     ui::append(&list_header, &search_scope)?;
     let search_history = ui::combo(&["Recent searches"], 0, Some("Recent searches"))?;
     ui::min_width(&search_history, 120.0)?;
     ui::set_visible(&search_history, false)?;
+    ui::set_column(&search_history, 3)?;
     ui::append(&list_header, &search_history)?;
+    let select_button = ui::button("Select", Some("Select messages"), None)?;
+    ui::set_column(&select_button, 4)?;
+    ui::append(&list_header, &select_button)?;
     ui::set_row(&list_header, 0)?;
     ui::append(&list_pane, &list_header)?;
     // The bulk bar sits above the list and stays hidden until a row is
     // ticked. One dropdown keeps it a single row tall even in a narrow pane.
-    let bulk_bar = ui::stack_sm(Orientation::Horizontal)?;
+    let bulk_bar = ui::grid_row(&[(GridUnitType::Star, 1.0), (GridUnitType::Auto, 0.0)])?;
     ui::margin(&bulk_bar, 6.0, 2.0, 6.0, 4.0)?;
     let bulk_count = ui::text("0 selected")?;
     ui::append(&bulk_bar, &bulk_count)?;
-    let bulk_spacer = ui::text("")?;
-    ui::stretch_horizontal(&bulk_spacer)?;
-    ui::append(&bulk_bar, &bulk_spacer)?;
     let bulk_actions = ui::combo(
         &[
             "Choose an action…",
@@ -4884,6 +5215,7 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
         0,
         Some("Bulk actions"),
     )?;
+    ui::set_column(&bulk_actions, 1)?;
     ui::append(&bulk_bar, &bulk_actions)?;
     ui::set_visible(&bulk_bar, false)?;
     ui::set_row(&bulk_bar, 1)?;
@@ -4941,7 +5273,11 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
     ui::append(&reader_host, &reader_content)?;
 
     let header = ui::stack(Orientation::Vertical, 6.0)?;
-    let actions = ui::stack(Orientation::Horizontal, 6.0)?;
+    // Two Grid columns keep the state toggles at the right edge; a stretched
+    // spacer in a horizontal StackPanel has no effect on the stacking axis.
+    let actions = ui::grid_row(&[(GridUnitType::Star, 1.0), (GridUnitType::Auto, 0.0)])?;
+    let actions_left = ui::stack_sm(Orientation::Horizontal)?;
+    let actions_right = ui::stack_sm(Orientation::Horizontal)?;
     let html_button = ui::button(
         "Show HTML",
         Some("Show HTML"),
@@ -4958,8 +5294,6 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
     )?;
     let forward_button = ui::icon_only_button(design_tokens::glyph::FORWARD, "Forward")?;
     mailin_winui_sys::AutomationProperties::SetHelpText(&forward_button, "Forward message")?;
-    let actions_spacer = ui::text("")?;
-    ui::stretch_horizontal(&actions_spacer)?;
     let flag_button = ui::icon_only_button(design_tokens::glyph::STAR, "Star")?;
     mailin_winui_sys::AutomationProperties::SetHelpText(&flag_button, "Toggle star/flag")?;
     let read_button = ui::icon_only_button(design_tokens::glyph::INBOX, "Mark read")?;
@@ -4982,19 +5316,21 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
     ui::set_visible(&outbox_retry_button, false)?;
     ui::set_visible(&outbox_discard_button, false)?;
     ui::set_visible(&outbox_edit_button, false)?;
-    ui::append(&actions, &html_button)?;
-    ui::append(&actions, &reply_button)?;
-    ui::append(&actions, &reply_all_button)?;
-    ui::append(&actions, &forward_button)?;
-    ui::append(&actions, &archive_button)?;
-    ui::append(&actions, &junk_button)?;
-    ui::append(&actions, &trash_button)?;
-    ui::append(&actions, &outbox_retry_button)?;
-    ui::append(&actions, &outbox_discard_button)?;
-    ui::append(&actions, &outbox_edit_button)?;
-    ui::append(&actions, &actions_spacer)?;
-    ui::append(&actions, &flag_button)?;
-    ui::append(&actions, &read_button)?;
+    ui::append(&actions_left, &html_button)?;
+    ui::append(&actions_left, &reply_button)?;
+    ui::append(&actions_left, &reply_all_button)?;
+    ui::append(&actions_left, &forward_button)?;
+    ui::append(&actions_left, &archive_button)?;
+    ui::append(&actions_left, &junk_button)?;
+    ui::append(&actions_left, &trash_button)?;
+    ui::append(&actions_left, &outbox_retry_button)?;
+    ui::append(&actions_left, &outbox_discard_button)?;
+    ui::append(&actions_left, &outbox_edit_button)?;
+    ui::append(&actions_right, &flag_button)?;
+    ui::append(&actions_right, &read_button)?;
+    ui::append(&actions, &actions_left)?;
+    ui::set_column(&actions_right, 1)?;
+    ui::append(&actions, &actions_right)?;
     ui::append(&header, &actions)?;
 
     let reader_subject = ui::heading("", Some(22.0), Some(700), Some(2))?;
@@ -5118,17 +5454,33 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
 
     // Responsive layout handler.
     //
-    // On narrow windows the folder list collapses into the hamburger menu.
-    // The size handler and the hamburger button share the state, so they
-    // always agree on whether the list is open.
+    // The size handler, the hamburger and MainWindow share the responsive
+    // state, so they always agree on which pane is visible.
     let sidebar_for_layout = sidebar.clone();
+    let list_pane_for_size = list_pane.clone();
+    let reader_host_for_size = reader_host.clone();
+    let sidebar_column_for_size = sidebar_column.clone();
+    let list_column_for_size = list_column.clone();
+    let reader_column_for_size = reader_column.clone();
+    let back_button_for_size = back_button.clone();
     let hamburger_btn = hamburger.clone();
     let sidebar_open = Rc::new(Cell::new(true));
-    let was_mobile = Rc::new(Cell::new(false));
+    let reader_open = Rc::new(Cell::new(false));
+    let window_width = Rc::new(Cell::new(1280.0));
     let sidebar_open_for_size = sidebar_open.clone();
-    let was_mobile_for_size = was_mobile.clone();
+    let reader_open_for_size = reader_open.clone();
+    let window_width_for_size = window_width.clone();
 
-    let window_for_size = window.clone();
+    // Shared between the resize handler and MainWindow so the toolbar and
+    // the account-visibility rules always agree.
+    let compact_toolbar = Rc::new(Cell::new(false));
+    let has_accounts = Rc::new(Cell::new(false));
+
+    let account_combo_for_size = account_combo.clone();
+    let sync_status_for_size = sync_status.clone();
+    let search_for_size = search.clone();
+    let compact_for_size = Rc::clone(&compact_toolbar);
+    let has_accounts_for_size = Rc::clone(&has_accounts);
     let size_changed_token = window.SizeChanged(move |_sender, args| {
         // `NewSize` lives on `ISizeChangedEventArgs`; the window's own event
         // args type only carries the (empty) window-specific interface.
@@ -5142,51 +5494,79 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
             .unwrap_or_default();
         let width = size.width as f64;
 
-        // Enforce the minimum *content* size. The projection does not expose
-        // OverlappedPresenter's preferred minimum, so clamp on resize. The
-        // guard prevents a feedback loop when Resize raises SizeChanged again.
-        let too_small = size.width < MIN_WINDOW_WIDTH || size.height < MIN_WINDOW_HEIGHT;
-        if too_small
-            && let Ok(app_window) = window_for_size
-                .cast::<mailin_winui_sys::IWindow2>()
-                .and_then(|window| window.AppWindow())
-        {
-            let _ = app_window.Resize(mailin_winui_sys::SizeInt32 {
-                width: size.width.max(MIN_WINDOW_WIDTH) as i32,
-                height: size.height.max(MIN_WINDOW_HEIGHT) as i32,
-            });
-        }
+        // Do not resize the window back to a hard minimum: snapped layouts
+        // place windows narrower than that on purpose. The responsive code
+        // below adapts the toolbar and panes to whatever width Windows gives us.
 
         let is_mobile = width < BREAKPOINT_MOBILE;
         let is_tablet = (BREAKPOINT_MOBILE..BREAKPOINT_TABLET).contains(&width);
+        let compact = width < BREAKPOINT_TABLET;
+        compact_for_size.set(compact);
+
+        // Compact toolbar: the account picker moves to the folder pane, the
+        // status text is hidden (its live region remains on the title), and
+        // the search box shrinks. This keeps the bar usable at 640 px and
+        // 200% text scaling without clipping.
+        let show_account_chrome = has_accounts_for_size.get();
+        let _ = ui::set_visible(&account_combo_for_size, show_account_chrome && !compact);
+        let _ = ui::set_visible(&sync_status_for_size, show_account_chrome && !compact);
+        if let Ok(element) = search_for_size.cast::<FrameworkElement>() {
+            let _ = element.SetWidth(if compact { 120.0 } else { 220.0 });
+        }
 
         // Show/hide hamburger menu
         let _ = ui::set_visible(&hamburger_btn, is_mobile || is_tablet);
 
-        // On mobile the folder list is hidden until the hamburger opens it.
-        // On tablet and desktop the grid's star columns size themselves, so
-        // the list is always shown.
-        if is_mobile {
-            if !was_mobile_for_size.replace(true) {
-                // The window just became narrow: collapse the folder list.
-                sidebar_open_for_size.set(false);
-                let _ = ui::set_visible(&sidebar_for_layout, false);
-            }
-        } else {
-            was_mobile_for_size.set(false);
-            sidebar_open_for_size.set(true);
-            let _ = ui::set_visible(&sidebar_for_layout, true);
+        window_width_for_size.set(width);
+        if is_mobile && sidebar_open_for_size.get() {
+            // Crossing into mobile closes the folder overlay by default; the
+            // hamburger can reopen it without leaving single-pane mode.
+            sidebar_open_for_size.set(false);
         }
+        let _ = apply_pane_columns(
+            is_mobile,
+            compact,
+            reader_open_for_size.get(),
+            sidebar_open_for_size.get(),
+            &sidebar_for_layout,
+            &list_pane_for_size,
+            &reader_host_for_size,
+            &sidebar_column_for_size,
+            &list_column_for_size,
+            &reader_column_for_size,
+            &back_button_for_size,
+        );
     })?;
 
-    // Hamburger click handler for mobile sidebar toggle
+    // Hamburger click handler for the narrow-window folder overlay.
     let hamburger_btn_click = hamburger.clone();
     let sidebar_for_hamburger = sidebar.clone();
+    let list_pane_for_hamburger = list_pane.clone();
+    let reader_host_for_hamburger = reader_host.clone();
+    let sidebar_column_for_hamburger = sidebar_column.clone();
+    let list_column_for_hamburger = list_column.clone();
+    let reader_column_for_hamburger = reader_column.clone();
+    let back_button_for_hamburger = back_button.clone();
     let sidebar_open_for_hamburger = sidebar_open.clone();
+    let reader_open_for_hamburger = reader_open.clone();
+    let window_width_for_hamburger = window_width.clone();
     let _hamburger_token = ui::on_click(&hamburger_btn_click, move || {
         let open = !sidebar_open_for_hamburger.get();
         sidebar_open_for_hamburger.set(open);
-        let _ = ui::set_visible(&sidebar_for_hamburger, open);
+        let width = window_width_for_hamburger.get();
+        let _ = apply_pane_columns(
+            width < BREAKPOINT_MOBILE,
+            width < BREAKPOINT_TABLET,
+            reader_open_for_hamburger.get(),
+            open,
+            &sidebar_for_hamburger,
+            &list_pane_for_hamburger,
+            &reader_host_for_hamburger,
+            &sidebar_column_for_hamburger,
+            &list_column_for_hamburger,
+            &reader_column_for_hamburger,
+            &back_button_for_hamburger,
+        );
     })?;
 
     // Open links in the system browser/mail client instead of navigating
@@ -5230,6 +5610,11 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
             batches: 0,
         })),
         undo_timer: std::rc::Rc::new(std::cell::RefCell::new(None)),
+        compact_toolbar,
+        has_accounts,
+        window_width,
+        sidebar_open,
+        reader_open,
         events: ui::Revokers::default(),
         folder_events: ui::Revokers::default(),
         message_events: ui::Revokers::default(),
@@ -5246,6 +5631,7 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
         rows_by_id: std::cell::RefCell::new(HashMap::new()),
         actions_by_id: std::cell::RefCell::new(HashMap::new()),
         find_open: std::cell::Cell::new(false),
+        selection_mode: std::cell::Cell::new(false),
         syncing_accounts: std::cell::RefCell::new(std::collections::HashSet::new()),
         widgets: Widgets {
             window: window.clone(),
@@ -5256,6 +5642,7 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
             banner_details,
             banner_retry,
             account_combo,
+            sidebar_account_combo,
             add_account,
             edit_account,
             compose,
@@ -5267,6 +5654,13 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
             welcome,
             welcome_add,
             mail,
+            sidebar_pane: sidebar.clone(),
+            list_pane: list_pane.clone(),
+            reader_host: reader_host.clone(),
+            sidebar_column: sidebar_column.clone(),
+            list_column: list_column.clone(),
+            reader_column: reader_column.clone(),
+            back_button: back_button.clone(),
             folder_list,
             folder_status_panel,
             folder_empty,
@@ -5277,6 +5671,7 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
             bulk_bar,
             bulk_count,
             bulk_actions,
+            select_button,
             message_scroll,
             message_list,
             message_empty_panel,
@@ -5328,6 +5723,80 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
     });
 
     this.events.keep(link_token);
+
+    // Multi-select mode hides the row checkboxes again when leaving it.
+    this.events.keep(ui::on_click(&this.widgets.select_button, {
+        let this = Rc::downgrade(&this);
+        move || {
+            if let Some(this) = this.upgrade() {
+                this.toggle_selection_mode();
+            }
+        }
+    })?);
+
+    // Back from the single-pane reader returns to the message list.
+    this.events.keep(ui::on_click(&this.widgets.back_button, {
+        let this = Rc::downgrade(&this);
+        move || {
+            if let Some(this) = this.upgrade() {
+                this.close_reader();
+            }
+        }
+    })?);
+
+    // App menu (Settings / Shortcuts / About). A MenuFlyout on the toolbar
+    // button gives these surfaces a discovery path for mouse users; the
+    // keyboard accelerators remain as a second path.
+    {
+        let flyout = MenuFlyout::new().context("could not create the app menu")?;
+        let add_item = |label: &str, handler: Box<dyn Fn() + 'static>| -> Result<()> {
+            let item = MenuFlyoutItem::new()?;
+            item.SetText(label)?;
+            let revoker = item.Click(move |_, _| handler())?;
+            this.events.keep(revoker);
+            let base: mailin_winui_sys::MenuFlyoutItemBase = item.cast()?;
+            flyout.Items()?.Append(&base)?;
+            Ok(())
+        };
+        add_item(
+            "Settings",
+            Box::new({
+                let this = Rc::downgrade(&this);
+                move || {
+                    if let Some(this) = this.upgrade() {
+                        this.show_preferences();
+                    }
+                }
+            }),
+        )?;
+        add_item(
+            "Keyboard shortcuts",
+            Box::new({
+                let this = Rc::downgrade(&this);
+                move || {
+                    if let Some(this) = this.upgrade() {
+                        this.show_shortcuts_help();
+                    }
+                }
+            }),
+        )?;
+        add_item(
+            "About Mailin",
+            Box::new({
+                let this = Rc::downgrade(&this);
+                move || {
+                    if let Some(this) = this.upgrade() {
+                        this.show_about();
+                    }
+                }
+            }),
+        )?;
+        let flyout_base: mailin_winui_sys::FlyoutBase = flyout.cast()?;
+        more_button
+            .cast::<mailin_winui_sys::IButton>()?
+            .SetFlyout(&flyout_base)?;
+    }
+
     // Keep the SizeChanged subscription alive: dropping the revoker unhooks
     // the responsive/minimum-size handler immediately.
     this.events.keep(size_changed_token);
@@ -5713,6 +6182,9 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
     )?);
 
     connect(&this)?;
+    // Start with the welcome-only toolbar; refresh_accounts reveals the rest
+    // as soon as the stored account list is available.
+    this.update_account_controls();
     this.refresh_accounts();
 
     // A broken preferences file was reset to defaults at startup; say so.
@@ -5805,16 +6277,30 @@ fn connect(this: &Rc<MainWindow>) -> Result<()> {
                     return;
                 }
                 let index = ui::selected_index(&this.widgets.account_combo);
-                if index == 0 && this.unified_inbox_visible() {
-                    this.enter_unified_inbox();
-                    return;
-                }
-                let account_index = index - usize::from(this.unified_inbox_visible());
-                if let Some(account) = this.state().accounts.get(account_index) {
-                    this.select_account(account.id);
-                }
+                // Keep the folder-pane switcher in step with the header one.
+                this.programmatic.store(true, Ordering::Relaxed);
+                ui::select_index(&this.widgets.sidebar_account_combo, index);
+                this.programmatic.store(false, Ordering::Relaxed);
+                this.account_combo_selected(index);
             }
         })?);
+
+    this.events.keep(ui::on_selection_changed(
+        &this.widgets.sidebar_account_combo,
+        {
+            let this = Rc::clone(this);
+            move || {
+                if this.programmatic.load(Ordering::Relaxed) {
+                    return;
+                }
+                let index = ui::selected_index(&this.widgets.sidebar_account_combo);
+                this.programmatic.store(true, Ordering::Relaxed);
+                ui::select_index(&this.widgets.account_combo, index);
+                this.programmatic.store(false, Ordering::Relaxed);
+                this.account_combo_selected(index);
+            }
+        },
+    )?);
 
     this.events
         .keep(ui::on_click(&this.widgets.message_empty_action, {
@@ -6177,8 +6663,15 @@ pub(crate) fn folder_title(folder: &Folder) -> String {
 }
 
 fn folder_row(folder: &Folder, this: &Rc<MainWindow>) -> Result<Button> {
-    let row = ui::stack(Orientation::Horizontal, 8.0)?;
-    ui::padding(&row, 6.0, 6.0, 6.0, 6.0)?;
+    // A star column makes the name (and the unread badge after it) extend to
+    // the end of the row. A horizontal StackPanel cannot do this, and a Panel
+    // has no Padding property, so the spacing lives on its Margin.
+    let row = ui::grid_row(&[
+        (GridUnitType::Auto, 0.0),
+        (GridUnitType::Star, 1.0),
+        (GridUnitType::Auto, 0.0),
+    ])?;
+    ui::margin_all(&row, 6.0)?;
     let marker = role_marker(folder.role);
     let marker_block = ui::icon(marker)?;
     // The role glyph is decoration; name it so it is announced as the
@@ -6186,7 +6679,7 @@ fn folder_row(folder: &Folder, this: &Rc<MainWindow>) -> Result<Button> {
     AutomationProperties::SetName(&marker_block, role_name(folder.role))?;
     ui::append(&row, &marker_block)?;
     let name = ui::text(&folder_title(folder))?;
-    ui::stretch_horizontal(&name)?;
+    ui::set_column(&name, 1)?;
     ui::append(&row, &name)?;
     let is_outbox = folder.id.is_outbox();
     // The Outbox badge counts queued messages, not unread ones.
@@ -6207,6 +6700,7 @@ fn folder_row(folder: &Folder, this: &Rc<MainWindow>) -> Result<Button> {
     if let Some(count) = badge_count {
         let badge = ui::text(&count.to_string())?;
         AutomationProperties::SetName(&badge, &badge_words(count))?;
+        ui::set_column(&badge, 2)?;
         ui::append(&row, &badge)?;
     }
     let button_label = match badge_count {
@@ -6215,6 +6709,24 @@ fn folder_row(folder: &Folder, this: &Rc<MainWindow>) -> Result<Button> {
     };
     let button = ui::content_button(&row, Some(&button_label), None)?;
     ui::padding(&button, 0.0, 0.0, 0.0, 0.0)?;
+    // Folder rows are Buttons, not a ListView with built-in selection state,
+    // so tint the current folder explicitly. Without this the only clue is
+    // the list title.
+    let selected = {
+        let state = this.state();
+        state.selection.folder == Some(folder.id) && !state.selection.search
+    };
+    if selected {
+        // Brush.Opacity is not exposed by the projection, so build the
+        // translucent selection brush from the active token colour in XAML.
+        let brush: mailin_winui_sys::SolidColorBrush = ui::load(&format!(
+            "<SolidColorBrush xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" \
+             Color=\"{}\" Opacity=\"0.16\" />",
+            design_tokens::tokens().colors.accent
+        ))?;
+        let control: IControl = button.cast()?;
+        control.SetBackground(&brush)?;
+    }
 
     // Right-click context menu for folder operations
     let flyout = MenuFlyout::new()?;
@@ -6326,6 +6838,7 @@ fn message_row(
     density: MessageListDensity,
     selected: bool,
     thread_expanded: bool,
+    selection_mode: bool,
 ) -> Result<MessageRowParts> {
     use MessageListDensity::{Compact, Cozy};
     let seen = message.is_seen();
@@ -6379,17 +6892,30 @@ fn message_row(
     }
     ui::append(&content, &leading)?;
 
-    // Indent by depth for threaded view
+    // Indent by depth for threaded view. `content` is a StackPanel, so it
+    // has no Padding property — set its Margin instead. Thickness is
+    // (left, top, right, bottom): horizontal padding (plus the thread indent)
+    // belongs on the sides, vertical padding above and below.
     let indent = (depth as f64) * 20.0;
-    ui::padding(
+    ui::margin(
         &content,
-        vertical_padding,
         horizontal_padding + indent,
         vertical_padding,
         horizontal_padding,
+        vertical_padding,
     )?;
 
-    let line = ui::stack(Orientation::Horizontal, 6.0)?;
+    // Auto / star / auto ... columns: the sender consumes the spare width so
+    // the timestamp stays at the right edge, while optional badges occupy
+    // zero-width auto columns when absent.
+    let line = ui::grid_row(&[
+        (GridUnitType::Auto, 0.0),
+        (GridUnitType::Star, 1.0),
+        (GridUnitType::Auto, 0.0),
+        (GridUnitType::Auto, 0.0),
+        (GridUnitType::Auto, 0.0),
+        (GridUnitType::Auto, 0.0),
+    ])?;
 
     // Thread expand/collapse control for thread roots. It is a real toggle
     // (not a decorative glyph), so assistive technology reports its state.
@@ -6412,13 +6938,10 @@ fn message_row(
                 "Expand thread"
             },
         )?;
-        ui::append(&line, &chevron)?;
+        ui::append(&line, &chevron)?; // column 0
         chevron_toggle = Some(chevron);
-    } else if depth > 0 {
-        // Placeholder for alignment with thread roots
-        let spacer = ui::text("  ")?;
-        ui::append(&line, &spacer)?;
     } else {
+        // Placeholder keeps the sender aligned with thread roots.
         let spacer = ui::text("  ")?;
         ui::append(&line, &spacer)?;
     }
@@ -6427,7 +6950,7 @@ fn message_row(
     if !seen {
         sender.SetFontWeight(mailin_winui_sys::FontWeight { weight: 600 })?;
     }
-    ui::stretch_horizontal(&sender)?;
+    ui::set_column(&sender, 1)?;
     ui::append(&line, &sender)?;
 
     // Reply count badge for thread roots
@@ -6436,6 +6959,7 @@ fn message_row(
         // The badge is a number in brackets; name it so it is announced as
         // the reply count instead of a stray "(3)".
         AutomationProperties::SetName(&badge, &format!("{} replies", message.thread_reply_count))?;
+        ui::set_column(&badge, 2)?;
         ui::append(&line, &badge)?;
     }
 
@@ -6443,15 +6967,19 @@ fn message_row(
         // A star glyph is read aloud as "black star"; name it instead.
         let star = ui::icon(design_tokens::glyph::STAR)?;
         AutomationProperties::SetName(&star, "Starred")?;
+        ui::set_column(&star, 3)?;
         ui::append(&line, &star)?;
     }
     if message.has_attachments {
         let clip = ui::icon(design_tokens::glyph::ATTACH)?;
         AutomationProperties::SetName(&clip, "Has attachments")?;
+        ui::set_column(&clip, 4)?;
         ui::append(&line, &clip)?;
     }
     let timestamp = message.sent_at.unwrap_or(message.received_at);
-    ui::append(&line, &ui::text(&format::list_time(now, timestamp))?)?;
+    let time = ui::text(&format::list_time(now, timestamp))?;
+    ui::set_column(&time, 5)?;
+    ui::append(&line, &time)?;
     ui::append(&column, &line)?;
 
     let subject = ui::text(&format::subject_label(message))?;
@@ -6495,6 +7023,10 @@ fn message_row(
     let checkbox = CheckBox::new().context("could not create a selection checkbox")?;
     let toggle: IToggleButton = checkbox.cast()?;
     toggle.SetIsChecked(Some(selected))?;
+    // The box only exists in the tab order while multi-select is active.
+    ui::set_visible(&checkbox, selection_mode)?;
+    let checkbox_element_for_tab: IUIElement = checkbox.cast()?;
+    checkbox_element_for_tab.SetIsTabStop(selection_mode)?;
     // Accessible name for the checkbox (multi-select toggle)
     AutomationProperties::SetName(&checkbox, "Select message")?;
     let checkbox_element: FrameworkElement = checkbox.cast()?;
@@ -6502,12 +7034,12 @@ fn message_row(
 
     // Quick-actions bar: hidden by default, revealed on hover.
     let actions_bar = ui::stack(Orientation::Horizontal, 4.0)?;
-    ui::padding(&actions_bar, 4.0, 4.0, 4.0, 4.0)?;
+    ui::margin_all(&actions_bar, 4.0)?;
     ui::set_visible(&actions_bar, false)?;
 
     let row = Grid::new().context("could not create a message row")?;
     ui::add_column(&row, GridUnitType::Auto, 0.0)?;
-    ui::star_column(&row)?;
+    let _ = ui::star_column(&row)?;
     ui::add_column(&row, GridUnitType::Auto, 0.0)?;
     ui::set_column(&checkbox, 0)?;
     ui::append(&row, &checkbox)?;
@@ -6520,9 +7052,9 @@ fn message_row(
 
 fn outbox_entry_row(entry: &OutboxEntry, _now: i64) -> Result<Button> {
     let column = ui::stack(Orientation::Vertical, 2.0)?;
-    ui::padding(&column, 6.0, 6.0, 6.0, 6.0)?;
+    ui::margin_all(&column, 6.0)?;
 
-    let line = ui::stack(Orientation::Horizontal, 6.0)?;
+    let line = ui::grid_row(&[(GridUnitType::Auto, 0.0), (GridUnitType::Star, 1.0)])?;
 
     let state_text = entry.state.as_str().to_uppercase();
     let state_label = ui::text(&state_text)?;
@@ -6540,10 +7072,11 @@ fn outbox_entry_row(entry: &OutboxEntry, _now: i64) -> Result<Button> {
 
     if let Some(error) = &entry.last_error {
         let error_label = ui::text(&format!("— {}", error))?;
-        ui::stretch_horizontal(&error_label)?;
+        ui::set_column(&error_label, 1)?;
         ui::append(&line, &error_label)?;
     } else {
         let attempts_label = ui::text(&format!("attempt {}/5", entry.attempts.saturating_add(1)))?;
+        ui::set_column(&attempts_label, 1)?;
         ui::append(&line, &attempts_label)?;
     }
     ui::append(&column, &line)?;

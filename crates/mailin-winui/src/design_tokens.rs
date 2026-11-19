@@ -143,6 +143,7 @@ pub mod glyph {
     pub const ADD: &str = "\u{E710}"; // Add
     pub const CHEVRON_DOWN: &str = "\u{E70D}";
     pub const CHEVRON_RIGHT: &str = "\u{E76C}";
+    pub const CHEVRON_LEFT: &str = "\u{E76B}";
     pub const STAR: &str = "\u{E734}";
     pub const ATTACH: &str = "\u{E723}";
     pub const INBOX: &str = "\u{E8BD}";

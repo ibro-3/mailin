@@ -99,7 +99,10 @@ This checklist must be completed and signed off for each release candidate befor
 
 - [ ] **OAuth2 is honest in both account wizards**: the wizard states that Mailin ships no shared client ID, names the provider registration path / `MAILIN_*_CLIENT_ID`, and keeps browser sign-in disabled until a client ID is present. Verify on GTK and WinUI.
 - [ ] **OAuth2 live sign-in verified with at least one provider** using a registered client ID and both loopback redirect URIs (`127.0.0.1` and `localhost`), or OAuth2 is explicitly documented as advanced/BYO in release notes.
-- [ ] **Windows minimum window size**: the main window cannot be resized below a usable size; the toolbar and reader are not clipped at 640×480 and 200% text scaling.
+- [ ] **Windows minimum window size**: the main window cannot be resized below a usable size; the toolbar and reader are not clipped at 640×480 and 200% text scaling. Below 1024 px the account picker moves into the folder pane and the search box shrinks.
+- [ ] **One-step provider setup (both platforms)**: picking Gmail, Outlook, Yahoo, iCloud, Fastmail or GMX — or typing a matching address — saves directly without the GTK server step; the summary's **Edit** link still exposes all server overrides. Manual providers keep the two-step GTK flow.
+- [ ] **Action and feedback hierarchy**: validation errors appear above the action row on both platforms; **Remove Account** is in a separate danger section, never between Test and Cancel.
+- [ ] **Sync status redundancy**: the GTK header chip changes icon as well as color for idle/syncing/connected/offline/error, with a text summary for screen readers.
 - [ ] **Windows error surface**: the banner shows short copy plus **Details** (untruncated error text) and **Retry** only when the core marks the error retryable; Details/Cancel never performs the failed action twice.
 - [ ] **Windows theme**: System/Light/Dark applies to the whole window without restart, and Windows high contrast uses system colors. The old "restart required" copy is gone.
 - [ ] **Recovery windows (both platforms)** state that server mail is unaffected and offer **Copy diagnostics**; the report contains no passwords, message bodies or addresses.
