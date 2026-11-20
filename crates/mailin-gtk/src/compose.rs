@@ -12,7 +12,6 @@ use libadwaita as adw;
 
 use mailin_core::compose::{
     PgpOptions, new_draft_key, recipient_addresses, template_draft, with_html_signature_prefix,
-    with_signature_prefix,
 };
 use mailin_core::html::sanitize_html;
 use mailin_core::{Account, AccountId, ComposeAttachment, MessageHeader, OutgoingMessage};
@@ -57,11 +56,12 @@ use webkit6::javascriptcore::Value as JSValue;
 use webkit6::prelude::*;
 use webkit6::{UserContentManager, WebView};
 
-/// Maximum size of a single attached file. Larger files would make the SQLite
-/// outbox and the SMTP submission needlessly fragile.
-const MAX_ATTACHMENT_BYTES: u64 = 50 * 1024 * 1024;
+/// Maximum size of a single attached file, shared with the WinUI client.
+/// Larger files would make the SQLite outbox and the SMTP submission
+/// needlessly fragile.
+const MAX_ATTACHMENT_BYTES: u64 = mailin_core::ui_constants::MAX_ATTACHMENT_BYTES;
 /// Soft warning threshold (raw bytes). Base64 encoding adds ~4/3 on the wire (M3a-6).
-const LARGE_ATTACHMENT_BYTES: usize = 40 * 1024 * 1024;
+const LARGE_ATTACHMENT_BYTES: u64 = mailin_core::ui_constants::LARGE_ATTACHMENT_BYTES;
 
 /// A snapshot either yields the composed message or the reason the composer
 /// state could not be read (a failed JavaScript evaluation must never be
@@ -2395,7 +2395,10 @@ fn rebuild_attachments(
     // M4-E: soft wire-size preflight warning (does not override key-manager actions).
     let total: usize = items.iter().map(|a| a.data.len()).sum();
     drop(items);
-    if total >= LARGE_ATTACHMENT_BYTES && banner_action.get() != 1 && banner_action.get() != 2 {
+    if total as u64 >= LARGE_ATTACHMENT_BYTES
+        && banner_action.get() != 1
+        && banner_action.get() != 2
+    {
         banner.set_button_label(None::<&str>);
         banner.set_title(&format!(
             "Attachments total ~{} (raw). On the wire this can be ~4/3 larger and may exceed server limits.",
@@ -2491,16 +2494,13 @@ fn load_attachment(file: &gio::File) -> std::result::Result<ComposeAttachment, S
 }
 
 // ------------------------------------------------------------------ prefill
+//
+// The draft builders live in `mailin_core::prefill` (shared with the WinUI
+// front-end); these wrappers only supply the GTK date formatter.
 
 /// Build a reply draft for `message`.
 pub fn reply(account: &Account, message: &MessageHeader, body: Option<&str>) -> OutgoingMessage {
-    let recipients = message
-        .from_addr
-        .clone()
-        .into_iter()
-        .collect::<Vec<_>>()
-        .join(", ");
-    reply_with(account, message, body, recipients, String::new())
+    mailin_core::prefill::reply(account, message, body, format::full_date)
 }
 
 /// Reply to the sender and keep everybody else from the original message in
@@ -2510,139 +2510,13 @@ pub fn reply_all(
     message: &MessageHeader,
     body: Option<&str>,
 ) -> OutgoingMessage {
-    let recipients = message.from_addr.clone().into_iter().collect::<Vec<_>>();
-    let mut cc = Vec::new();
-    for list in [&message.to_addrs, &message.cc_addrs] {
-        if let Ok(addresses) = recipient_addresses(list) {
-            cc.extend(addresses);
-        }
-    }
-    let mut seen = Vec::new();
-    cc.retain(|address| {
-        let keep = !address.eq_ignore_ascii_case(&account.email)
-            && !recipients
-                .iter()
-                .any(|recipient| recipient.eq_ignore_ascii_case(address))
-            && !seen
-                .iter()
-                .any(|kept: &String| kept.eq_ignore_ascii_case(address));
-        if keep {
-            seen.push(address.clone());
-        }
-        keep
-    });
-    let to = recipients.join(", ");
-    reply_with(account, message, body, to, cc.join(", "))
-}
-
-fn reply_with(
-    account: &Account,
-    message: &MessageHeader,
-    body: Option<&str>,
-    to: String,
-    cc: String,
-) -> OutgoingMessage {
-    let mut references = Vec::new();
-    if let Some(root) = message.thread_key.clone() {
-        references.push(root);
-    }
-    if let Some(id) = message.message_id.clone() {
-        references.push(id);
-    }
-    OutgoingMessage {
-        from_name: account.display_name.clone(),
-        from_addr: account.email.clone(),
-        to,
-        cc,
-        bcc: String::new(),
-        subject: reply_subject(&message.subject),
-        body: with_signature_prefix(&account.signature, &quoted_reply(message, body)),
-        html_body: None,
-        in_reply_to: message.message_id.clone(),
-        references,
-        draft_key: None,
-        attachments: Vec::new(),
-    }
+    mailin_core::prefill::reply_all(account, message, body, format::full_date)
 }
 
 /// Build a forwarding draft with the original headers and body quoted below a
 /// separator.
 pub fn forward(account: &Account, message: &MessageHeader, body: Option<&str>) -> OutgoingMessage {
-    let timestamp = message.sent_at.unwrap_or(message.received_at);
-    let mut text = String::new();
-    text.push_str("\n\n---------- Forwarded message ----------\n");
-    text.push_str(&format!("From: {}\n", message.from_display()));
-    text.push_str(&format!("Date: {}\n", format::full_date(timestamp)));
-    text.push_str(&format!("Subject: {}\n", format::subject_label(message)));
-    if !message.to_addrs.is_empty() {
-        text.push_str(&format!("To: {}\n", message.to_addrs));
-    }
-    if !message.cc_addrs.is_empty() {
-        text.push_str(&format!("Cc: {}\n", message.cc_addrs));
-    }
-    text.push('\n');
-    match body {
-        Some(body) if !body.trim().is_empty() => text.push_str(body.trim_end()),
-        _ => text.push_str("(no text body)"),
-    }
-    OutgoingMessage {
-        from_name: account.display_name.clone(),
-        from_addr: account.email.clone(),
-        subject: forward_subject(&message.subject),
-        body: with_signature_prefix(&account.signature, &text),
-        references: Vec::new(),
-        ..OutgoingMessage::default()
-    }
-}
-
-fn reply_subject(subject: &str) -> String {
-    let subject = subject.trim();
-    if subject.to_ascii_lowercase().starts_with("re:") {
-        subject.to_owned()
-    } else if subject.is_empty() {
-        "Re:".to_owned()
-    } else {
-        format!("Re: {subject}")
-    }
-}
-
-fn forward_subject(subject: &str) -> String {
-    let subject = subject.trim();
-    if subject.to_ascii_lowercase().starts_with("fwd:")
-        || subject.to_ascii_lowercase().starts_with("fw:")
-    {
-        subject.to_owned()
-    } else if subject.is_empty() {
-        "Fwd:".to_owned()
-    } else {
-        format!("Fwd: {subject}")
-    }
-}
-
-fn quoted_reply(message: &MessageHeader, body: Option<&str>) -> String {
-    let timestamp = message.sent_at.unwrap_or(message.received_at);
-    let mut text = format!(
-        "\n\nOn {}, {} wrote:\n",
-        format::full_date(timestamp),
-        message.from_display()
-    );
-    let quoted = body
-        .map(|body| {
-            body.lines()
-                .map(|line| {
-                    let line = line.trim_end();
-                    if line.is_empty() {
-                        ">".to_owned()
-                    } else {
-                        format!("> {line}")
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
-        })
-        .unwrap_or_default();
-    text.push_str(&quoted);
-    text
+    mailin_core::prefill::forward(account, message, body, format::full_date)
 }
 
 /// Show a dialog to save the current compose content as a template.
@@ -2827,6 +2701,7 @@ mod tests {
 
     #[test]
     fn subjects_do_not_get_double_prefixes() {
+        use mailin_core::prefill::{forward_subject, reply_subject};
         assert_eq!(reply_subject("Re: Hi"), "Re: Hi");
         assert_eq!(reply_subject(""), "Re:");
         assert_eq!(forward_subject("Fwd: Hi"), "Fwd: Hi");

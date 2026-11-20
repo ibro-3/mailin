@@ -43,11 +43,12 @@ pub fn show(
         search.update_property(&[Property::Label("Search folders")]);
     }
 
-    // Only real folders can be destinations, and only one row is selected
-    // at a time, so a row index maps straight into this vector.
+    // Only real folders can be destinations — virtual rows (Unified Inbox
+    // id 0, Outbox id -1) are never valid move targets — and only one row is
+    // selected at a time, so a row index maps straight into this vector.
     let candidates: Vec<Folder> = folders
         .iter()
-        .filter(|folder| folder.id.0 >= 0 && Some(folder.id) != exclude)
+        .filter(|folder| !folder.id.is_virtual_ui() && Some(folder.id) != exclude)
         .cloned()
         .collect();
 

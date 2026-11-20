@@ -1,36 +1,16 @@
-//! Small pure formatting helpers used by the GTK widgets.
+//! Formatting helpers for the GTK widgets.
 //!
-//! Everything in this module is free of widget state so it can be unit tested
-//! without a display server.
-
-use std::time::{SystemTime, UNIX_EPOCH};
+//! The pure logic lives in `mailin_core::format` (shared with the WinUI
+//! front-end); this module only adds the glib-backed calendar rendering.
 
 use gtk::glib;
 
-use mailin_core::MessageHeader;
-
-/// Current Unix timestamp in seconds.
-pub fn now_unix() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs().min(i64::MAX as u64) as i64)
-        .unwrap_or_default()
-}
+pub use mailin_core::format::{file_size, now_unix, one_line, sender_label, subject_label};
 
 /// Compact timestamp for the message list: `now`, `12 min`, `3 h`, `5 d`,
 /// then the calendar date.
 pub fn list_time(now: i64, then: i64) -> String {
-    if then <= 0 {
-        return String::new();
-    }
-    let delta = now.saturating_sub(then);
-    match delta {
-        d if d < 60 => "now".to_owned(),
-        d if d < 3_600 => format!("{} min", d / 60),
-        d if d < 86_400 => format!("{} h", d / 3_600),
-        d if d < 7 * 86_400 => format!("{} d", d / 86_400),
-        _ => short_date(then),
-    }
+    mailin_core::format::list_time(now, then, short_date)
 }
 
 /// `Oct 12` for the current year, `Oct 12, 2024` otherwise.
@@ -57,49 +37,6 @@ pub fn full_date(timestamp: i64) -> String {
         .and_then(|date| date.format("%a, %b %-e, %Y at %H:%M"))
         .map(|value| value.to_string())
         .unwrap_or_default()
-}
-
-/// Name shown in the message list: the display name when there is one.
-pub fn sender_label(message: &MessageHeader) -> String {
-    match (&message.from_name, &message.from_addr) {
-        (Some(name), _) if !name.trim().is_empty() => name.clone(),
-        (_, Some(address)) => address.clone(),
-        _ => "(unknown sender)".to_owned(),
-    }
-}
-
-/// Subject fallback for messages without one.
-pub fn subject_label(message: &MessageHeader) -> String {
-    let subject = message.subject.trim();
-    if subject.is_empty() {
-        "(no subject)".to_owned()
-    } else {
-        subject.to_owned()
-    }
-}
-
-/// Collapse a snippet to a single line of at most `max` characters.
-pub fn one_line(text: &str, max: usize) -> String {
-    let mut collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if collapsed.chars().count() > max {
-        collapsed = collapsed.chars().take(max.saturating_sub(1)).collect();
-        collapsed.push('…');
-    }
-    collapsed
-}
-
-/// Human readable file size for attachment metadata.
-pub fn file_size(bytes: u32) -> String {
-    const KIB: f64 = 1024.0;
-    const MIB: f64 = KIB * 1024.0;
-    let value = f64::from(bytes);
-    if value < KIB {
-        format!("{bytes} B")
-    } else if value < MIB {
-        format!("{:.0} KB", value / KIB)
-    } else {
-        format!("{:.1} MB", value / MIB)
-    }
 }
 
 #[cfg(test)]

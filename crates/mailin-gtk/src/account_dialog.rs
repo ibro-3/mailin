@@ -15,7 +15,6 @@ use gtk::accessible::Property;
 use gtk::glib;
 use mailin_core::{
     Account, AccountId, AuthMethod, OAuth2Tokens, OAuthProvider, PendingAuthorization, Security,
-    ServerSettings,
 };
 use secrecy::ExposeSecret;
 
@@ -47,88 +46,10 @@ fn clear_status_message(label: &gtk::Label) {
 /// A shared, replaceable refresh callback stored behind interior mutability.
 type RefreshFn = Rc<RefCell<Option<Box<dyn Fn()>>>>;
 
-/// Values read back from the form. Kept separate from the widgets so account
-/// construction can be unit tested.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Draft {
-    display_name: String,
-    email: String,
-    password: String,
-    auth_method: AuthMethod,
-    oauth2: OAuth2Tokens,
-    imap: ServerDraft,
-    smtp: ServerDraft,
-    /// Sync preferences carried from the edited account; new accounts get
-    /// the defaults with the poll override from the row.
-    sync: mailin_core::AccountSyncSettings,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ServerDraft {
-    host: String,
-    port: String,
-    username: String,
-    security: Security,
-}
-
-impl Draft {
-    fn build(&self, require_password: bool) -> std::result::Result<Account, String> {
-        if require_password {
-            match self.auth_method {
-                AuthMethod::Password if self.password.is_empty() => {
-                    return Err("Enter the account password.".to_owned());
-                }
-                AuthMethod::OAuth2 if self.oauth2.access_token.is_empty() => {
-                    return Err("Sign in with the provider to obtain an access token.".to_owned());
-                }
-                _ => {}
-            }
-        }
-
-        let email = self.email.trim();
-        let display_name = if self.display_name.trim().is_empty() {
-            email.split_once('@').map_or(email, |(local, _)| local)
-        } else {
-            self.display_name.trim()
-        };
-
-        let mut imap = self.imap.build(email, "IMAP")?;
-        let mut smtp = self.smtp.build(email, "SMTP")?;
-        if self.auth_method == AuthMethod::OAuth2 {
-            imap.auth_method = AuthMethod::OAuth2;
-            imap.oauth2 = self.oauth2.clone();
-            smtp.auth_method = AuthMethod::OAuth2;
-            smtp.oauth2 = self.oauth2.clone();
-        }
-        let mut account = Account::new(display_name, email, imap, smtp);
-        account.sync = self.sync.clone();
-        account.validate().map_err(|error| error.to_string())?;
-        Ok(account)
-    }
-}
-
-impl ServerDraft {
-    fn build(&self, email: &str, label: &str) -> std::result::Result<ServerSettings, String> {
-        let port = self
-            .port
-            .trim()
-            .parse::<u16>()
-            .map_err(|_| format!("{label} port must be a number between 1 and 65535."))?;
-        let username = if self.username.trim().is_empty() {
-            email
-        } else {
-            self.username.trim()
-        };
-        Ok(ServerSettings {
-            host: self.host.trim().to_owned(),
-            port,
-            security: self.security,
-            username: username.to_owned(),
-            auth_method: AuthMethod::default(),
-            oauth2: OAuth2Tokens::default(),
-        })
-    }
-}
+// The form values and validation live in `mailin_core::account_draft`
+// (shared with the WinUI wizard); the GTK poll widget is resolved into
+// `sync.poll_interval_secs` in `FormRows::draft` before building.
+use mailin_core::account_draft::{AccountDraft as Draft, ServerDraft};
 
 /// Shared submit callback: the header's Add Account action and the footer
 /// Save button both call through this slot.
@@ -196,14 +117,21 @@ pub fn present(
     let oauth_client_id_row = adw::EntryRow::builder()
         .title("Client ID (from your provider)")
         .build();
+    // Pre-fill with the bundled ID when the build has one, so the happy path
+    // is a single "Sign in with browser" click. The field stays editable for
+    // BYO deployments and custom providers.
+    let initial_client_id = provider_at(0).default_client_id();
+    oauth_client_id_row.set_text(&initial_client_id);
     oauth_client_id_row.set_tooltip_text(Some(
-        "Mailin has no shared client ID. Paste the public identifier of an OAuth2 \
-         application you registered with this provider, or ask your administrator.",
+        "Mailin includes a client ID for Gmail and Outlook. For other providers, \
+         paste the public identifier of an OAuth2 application you registered.",
     ));
-    // OAuth2 is useful but cannot work out of the box: Mailin ships no shared
-    // client ID. Say so before the user clicks Sign in and hits a dead end.
     let oauth_client_hint = adw::ActionRow::builder()
-        .title("A client ID is required")
+        .title(if provider_at(0).has_built_in_client_id() {
+            "Client ID included"
+        } else {
+            "A client ID is required"
+        })
         .subtitle(provider_at(0).client_id_hint())
         .build();
     oauth_client_hint.add_css_class("dim-label");
@@ -844,6 +772,11 @@ pub fn present(
             if current.trim().is_empty() || current == previous_default {
                 oauth_client_id_row.set_text(&provider.default_client_id());
             }
+            oauth_client_hint.set_title(if provider.has_built_in_client_id() {
+                "Client ID included"
+            } else {
+                "A client ID is required"
+            });
             oauth_client_hint.set_subtitle(&provider.client_id_hint());
         }
     });
@@ -857,7 +790,7 @@ pub fn present(
             oauth_sign_in.set_sensitive(!row.text().trim().is_empty());
         }
     });
-    oauth_sign_in.set_sensitive(false);
+    oauth_sign_in.set_sensitive(!initial_client_id.trim().is_empty());
 
     // Pre-fill form if editing
     if let Some(account) = existing_account.clone() {
