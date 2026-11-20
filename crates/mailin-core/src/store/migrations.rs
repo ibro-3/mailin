@@ -25,9 +25,10 @@ pub(crate) const MIGRATIONS: &[(i64, &str)] = &[
         15,
         include_str!("../../migrations/0015_folders_prune_watermark.sql"),
     ),
+    (16, include_str!("../../migrations/0016_pruned_uids.sql")),
 ];
 
-pub const SCHEMA_VERSION: i64 = 15;
+pub const SCHEMA_VERSION: i64 = 16;
 
 /// Snapshot the database before pending migrations are applied, so a failed
 /// migration never leaves the user with nothing to fall back to. Best

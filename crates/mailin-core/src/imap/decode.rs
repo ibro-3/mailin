@@ -101,6 +101,12 @@ fn decode_base64_utf16be(encoded: &str) -> Option<String> {
             bytes.push((acc >> bits) as u8);
         }
     }
+    // Canonical base64 requires the leftover pad bits to be zero. Accepting
+    // non-zero pads would let two distinct wire names decode to the same
+    // Unicode folder (a folder-spoofing/collision vector).
+    if bits > 0 && acc & ((1 << bits) - 1) != 0 {
+        return None;
+    }
     if bytes.len() % 2 != 0 {
         return None;
     }
@@ -212,5 +218,18 @@ mod tests {
         assert_eq!(mutf7_decode("&APw"), "&APw");
         // Impossible base64 length (mod 4 == 1).
         assert_eq!(mutf7_decode("&ABCDE-"), "&ABCDE-");
+    }
+
+    #[test]
+    fn non_canonical_pad_bits_are_rejected() {
+        // `&APw-` decodes to ü (0x00FC). The final base64 character carries
+        // two pad bits; a non-zero pad would decode to the same name from a
+        // different wire string, colliding two folders into one local row.
+        assert_eq!(mutf7_decode("&APw-"), "ü");
+        // `w` = 48 = 110000b; the trailing 2 bits are 00 (canonical).
+        // `x` = 49 = 110001b; the trailing pad bit is 1 (non-canonical).
+        assert_eq!(mutf7_decode("&APx-"), "&APx-");
+        assert_eq!(mutf7_decode("&APy-"), "&APy-");
+        assert_eq!(mutf7_decode("&APz-"), "&APz-");
     }
 }

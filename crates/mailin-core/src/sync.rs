@@ -132,9 +132,13 @@ pub(crate) async fn sync_folder(
                     since_modseq = last_modseq,
                     "CONDSTORE MODSEQ found flag changes"
                 );
-                // Fetch flags only for changed messages
+                // Fetch flags only for changed messages. The CHANGEDSINCE
+                // modifier closes the race where a flag change lands between
+                // the SEARCH and the FETCH (see fetch_flags_changed_since).
                 let changed_vec: Vec<u32> = changed_uids.into_iter().collect();
-                let flag_updates = session.fetch_flags_for_uids(&changed_vec).await?;
+                let flag_updates = session
+                    .fetch_flags_changed_since(&changed_vec, last_modseq)
+                    .await?;
                 mailbox.store().set_flags_many(folder.id, &flag_updates)?;
             }
             Ok(_) => {
@@ -169,16 +173,18 @@ pub(crate) async fn sync_folder(
         }
     };
 
-    // UIDs at or below the retention watermark were discarded on purpose;
-    // never re-import them, even in a full re-scan.
-    let watermark = mailbox
+    // UIDs the retention pass discarded on purpose are never re-imported,
+    // even in a full re-scan. The exclusion is an exact set, not a watermark:
+    // a MAX(uid) watermark would hide newer low-UID messages whenever an
+    // old-dated message was APPENDed with a high UID.
+    let pruned = mailbox
         .store()
-        .prune_watermark(folder.id)
+        .pruned_uids(folder.id)
         .unwrap_or_else(|error| {
-            tracing::warn!(%error, "could not read the prune watermark; keeping everything");
-            0
+            tracing::warn!(%error, "could not read the pruned UIDs; keeping everything");
+            std::collections::HashSet::new()
         });
-    let new_uids = filter_new_uids(&remote, &local, watermark);
+    let new_uids = filter_new_uids(&remote, &local, &pruned);
     let new_count = new_uids.len();
     let mut created = 0usize;
     let mut created_ids: Vec<crate::model::MessageId> = Vec::new();
@@ -188,49 +194,75 @@ pub(crate) async fn sync_folder(
             .iter()
             .map(|header| message_from_header(folder.id, header))
             .collect();
-        let results = mailbox.store().upsert_messages(&messages)?;
+        // Bulk upsert + contact seeding is a whole transaction proportional
+        // to the page size: run it on the blocking pool so it never stalls a
+        // network runtime worker (there are only two).
+        let store = mailbox.store_handle();
+        let account_id = folder.account_id;
+        let results = tokio::task::spawn_blocking(move || {
+            let results = store.upsert_messages(&messages)?;
+            // Seed contacts from new messages
+            for message in &messages {
+                // From address
+                if let Some(addr) = &message.from_addr {
+                    let name = message.from_name.as_deref().unwrap_or("");
+                    let _ = store.upsert_contact(&account_id, addr, name, false);
+                }
+                // To addresses
+                for addr in parse_address_list(&message.to_addrs) {
+                    let _ = store.upsert_contact(&account_id, &addr, "", false);
+                }
+                // Cc addresses
+                for addr in parse_address_list(&message.cc_addrs) {
+                    let _ = store.upsert_contact(&account_id, &addr, "", false);
+                }
+            }
+            Ok::<_, crate::error::Error>(results)
+        })
+        .await
+        .map_err(|e| crate::error::Error::Config(format!("store task failed: {e}")))??;
         for result in results {
             if result.created {
                 created += 1;
                 created_ids.push(result.id);
             }
         }
-
-        // Seed contacts from new messages
-        for message in &messages {
-            let account_id = folder.account_id;
-            // From address
-            if let Some(addr) = &message.from_addr {
-                let name = message.from_name.as_deref().unwrap_or("");
-                let _ = mailbox
-                    .store()
-                    .upsert_contact(&account_id, addr, name, false);
-            }
-            // To addresses
-            for addr in parse_address_list(&message.to_addrs) {
-                let _ = mailbox
-                    .store()
-                    .upsert_contact(&account_id, &addr, "", false);
-            }
-            // Cc addresses
-            for addr in parse_address_list(&message.cc_addrs) {
-                let _ = mailbox
-                    .store()
-                    .upsert_contact(&account_id, &addr, "", false);
-            }
-        }
     }
 
     let mut deleted = 0usize;
     if mode == SyncMode::Full {
-        for uid in local.difference(&remote) {
-            if mailbox.store().delete_message(folder.id, *uid)?.is_some() {
-                deleted += 1;
-            }
+        let gone: Vec<u32> = local.difference(&remote).copied().collect();
+        if !gone.is_empty() {
+            let store = mailbox.store_handle();
+            let folder_id = folder.id;
+            deleted = tokio::task::spawn_blocking(move || {
+                let mut deleted = 0usize;
+                for uid in gone {
+                    if store.delete_message(folder_id, uid)?.is_some() {
+                        deleted += 1;
+                    }
+                }
+                Ok::<_, crate::error::Error>(deleted)
+            })
+            .await
+            .map_err(|e| crate::error::Error::Config(format!("store task failed: {e}")))??;
         }
         if remote.len() <= FLAG_REFRESH_LIMIT {
             let flags = session.fetch_all_flags().await?;
-            mailbox.store().set_flags_many(folder.id, &flags)?;
+            let store = mailbox.store_handle();
+            let folder_id = folder.id;
+            tokio::task::spawn_blocking(move || store.set_flags_many(folder_id, &flags))
+                .await
+                .map_err(|e| crate::error::Error::Config(format!("store task failed: {e}")))??;
+        } else {
+            // Skipping the flag refresh silently would leave read state stale
+            // forever on huge folders without CONDSTORE; say so in the log.
+            tracing::warn!(
+                folder = %folder.name,
+                messages = remote.len(),
+                limit = FLAG_REFRESH_LIMIT,
+                "folder too large for a full flag refresh; read state may lag until CONDSTORE deltas apply"
+            );
         }
     }
 
@@ -314,11 +346,11 @@ pub(crate) fn message_from_header(
 pub(crate) fn filter_new_uids(
     remote: &std::collections::HashSet<u32>,
     local: &std::collections::HashSet<u32>,
-    watermark: u32,
+    pruned: &std::collections::HashSet<u32>,
 ) -> Vec<u32> {
     let mut new_uids: Vec<u32> = remote
         .iter()
-        .filter(|uid| !local.contains(*uid) && **uid > watermark)
+        .filter(|uid| !local.contains(*uid) && !pruned.contains(*uid))
         .copied()
         .collect();
     new_uids.sort_unstable();
@@ -371,14 +403,30 @@ mod tests {
     }
 
     #[test]
-    fn filter_new_uids_honours_the_retention_watermark() {
+    fn filter_new_uids_honours_the_retention_exclusions() {
         let local = HashSet::from([1, 3]);
         let remote = HashSet::from([1, 2, 3, 4, 5]);
-        assert_eq!(filter_new_uids(&remote, &local, 0), vec![2, 4, 5]);
-        // Retention discarded UIDs <= 4: only 5 is importable.
-        assert_eq!(filter_new_uids(&remote, &local, 4), vec![5]);
-        // Everything discarded.
-        assert_eq!(filter_new_uids(&remote, &local, 5), Vec::<u32>::new());
+        let none = HashSet::new();
+        assert_eq!(filter_new_uids(&remote, &local, &none), vec![2, 4, 5]);
+        // Retention discarded UIDs 2 and 4: only 5 is importable.
+        let pruned = HashSet::from([2, 4]);
+        assert_eq!(filter_new_uids(&remote, &local, &pruned), vec![5]);
+        // Everything new was discarded.
+        let pruned = HashSet::from([2, 4, 5]);
+        assert_eq!(filter_new_uids(&remote, &local, &pruned), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn a_high_uid_pruned_message_does_not_hide_newer_low_uids() {
+        // Regression: an old-dated message APPENDed with a high UID (a Sent
+        // copy, an imported archive) must not exclude newer messages with
+        // lower UIDs from re-import. A MAX(uid) watermark did exactly that.
+        let local = HashSet::from([10]);
+        let remote = HashSet::from([10, 11, 12, 500]);
+        // Only UID 500 was pruned (old date, high UID). 11 and 12 are newer
+        // messages with lower UIDs and must still be importable.
+        let pruned = HashSet::from([500]);
+        assert_eq!(filter_new_uids(&remote, &local, &pruned), vec![11, 12]);
     }
 
     #[test]

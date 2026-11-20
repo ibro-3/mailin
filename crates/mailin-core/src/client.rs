@@ -14,7 +14,7 @@ use crate::config::Paths;
 use crate::credentials::CredentialsStore;
 use crate::error::{Error, Result};
 use crate::model::{
-    Folder, FolderId, MessageHeader, MessageId, OutboxEntry, OutboxState, PgpKey, PgpMime, Plugin,
+    Folder, FolderId, MessageHeader, MessageId, OutboxEntry, PgpKey, PgpMime, Plugin,
     SignatureStatus, VirtualFolderKind,
 };
 use crate::store::Store;
@@ -100,6 +100,7 @@ pub struct Mailin {
     store: Arc<Store>,
     credentials: Arc<dyn CredentialsStore>,
     events: broadcast::Sender<Event>,
+    #[cfg(feature = "experimental")]
     plugin_system: Arc<RwLock<Option<Arc<crate::plugins::PluginSystem>>>>,
     config_cache: Arc<RwLock<Option<crate::Config>>>,
     config_paths: Arc<Paths>,
@@ -153,6 +154,7 @@ impl Mailin {
             store,
             credentials,
             events,
+            #[cfg(feature = "experimental")]
             plugin_system: Arc::new(RwLock::new(None)),
             config_cache,
             config_paths,
@@ -161,6 +163,15 @@ impl Mailin {
 
     pub fn store(&self) -> &Store {
         &self.store
+    }
+
+    /// An owned handle to the store for `tokio::task::spawn_blocking`.
+    ///
+    /// The store is a synchronous SQLite connection behind a mutex; running
+    /// a heavy query directly inside an async task blocks a runtime worker.
+    /// Network workers use this to move bulk writes off the async runtime.
+    pub fn store_handle(&self) -> Arc<Store> {
+        Arc::clone(&self.store)
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {
@@ -622,11 +633,13 @@ impl Mailin {
     }
 
     /// Get the plugin system for managing Lua plugins.
+    #[cfg(feature = "experimental")]
     pub async fn plugin_system(&self) -> Option<Arc<crate::plugins::PluginSystem>> {
         self.plugin_system.read().ok().and_then(|c| c.clone())
     }
 
     /// Set the plugin system (called by Engine after initialization).
+    #[cfg(feature = "experimental")]
     pub async fn set_plugin_system(&self, system: Arc<crate::plugins::PluginSystem>) {
         if let Ok(mut guard) = self.plugin_system.write() {
             *guard = Some(system);
@@ -634,6 +647,7 @@ impl Mailin {
     }
 
     /// List all loaded plugins.
+    #[cfg(feature = "experimental")]
     pub async fn list_plugins(&self) -> Vec<Plugin> {
         if let Some(sys) = self.plugin_system().await {
             sys.list_plugins().await
@@ -643,6 +657,7 @@ impl Mailin {
     }
 
     /// Enable/disable a plugin.
+    #[cfg(feature = "experimental")]
     pub async fn set_plugin_enabled(&self, name: &str, enabled: bool) -> Result<()> {
         if let Some(sys) = self.plugin_system().await {
             sys.set_enabled(name, enabled).await
@@ -652,6 +667,7 @@ impl Mailin {
     }
 
     /// Unload a plugin.
+    #[cfg(feature = "experimental")]
     pub async fn unload_plugin(&self, name: &str) -> Result<()> {
         if let Some(sys) = self.plugin_system().await {
             sys.unload(name).await
@@ -661,6 +677,7 @@ impl Mailin {
     }
 
     /// List all loaded plugins (blocking version).
+    #[cfg(feature = "experimental")]
     pub fn list_plugins_blocking(&self) -> Result<Vec<Plugin>> {
         let runtime = tokio::runtime::Runtime::new()
             .map_err(|e| Error::Config(format!("could not start the plugin runtime: {e}")))?;
@@ -668,10 +685,38 @@ impl Mailin {
     }
 
     /// Enable/disable a plugin (blocking version).
+    #[cfg(feature = "experimental")]
     pub fn set_plugin_enabled_blocking(&self, name: &str, enabled: bool) -> Result<()> {
         let runtime = tokio::runtime::Runtime::new()
             .map_err(|e| Error::Config(format!("could not start the plugin runtime: {e}")))?;
         runtime.block_on(self.set_plugin_enabled(name, enabled))
+    }
+
+    // Plugin support is compiled out of release builds. These stubs keep the
+    // front-end API stable so the UI can be hidden behind the same feature.
+    #[cfg(not(feature = "experimental"))]
+    pub async fn list_plugins(&self) -> Vec<Plugin> {
+        Vec::new()
+    }
+
+    #[cfg(not(feature = "experimental"))]
+    pub async fn set_plugin_enabled(&self, _name: &str, _enabled: bool) -> Result<()> {
+        Ok(())
+    }
+
+    #[cfg(not(feature = "experimental"))]
+    pub async fn unload_plugin(&self, _name: &str) -> Result<()> {
+        Ok(())
+    }
+
+    #[cfg(not(feature = "experimental"))]
+    pub fn list_plugins_blocking(&self) -> Result<Vec<Plugin>> {
+        Ok(Vec::new())
+    }
+
+    #[cfg(not(feature = "experimental"))]
+    pub fn set_plugin_enabled_blocking(&self, _name: &str, _enabled: bool) -> Result<()> {
+        Ok(())
     }
 
     /// Build an outgoing message, applying PGP options. Returns the wire bytes
@@ -914,9 +959,7 @@ impl Mailin {
     }
 
     pub fn retry_outbox(&self, entry_id: i64) -> Result<bool> {
-        let changed = self
-            .store
-            .set_outbox_state(entry_id, OutboxState::Queued, None)?;
+        let changed = self.store.requeue_outbox(entry_id)?;
         if changed {
             self.publish(Event::OutboxChanged);
         }

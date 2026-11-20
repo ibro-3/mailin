@@ -13,7 +13,9 @@
 //!   keyring through [`CredentialsStore`].
 
 pub mod account;
+pub mod account_draft;
 pub mod autoconfig;
+#[cfg(feature = "experimental")]
 mod caldav;
 pub mod cid;
 pub mod client;
@@ -23,16 +25,20 @@ pub mod credentials;
 pub mod engine;
 pub mod error;
 mod folder_selection;
+pub mod format;
 pub mod html;
 mod imap;
-pub mod list_diff;
 pub mod logging;
 pub mod mailto;
 pub mod model;
 pub mod oauth;
+pub mod paging;
 pub mod pgp;
+#[cfg(feature = "experimental")]
 pub mod plugins;
+pub mod prefill;
 mod recovery;
+#[cfg(feature = "experimental")]
 pub mod rules;
 pub mod search;
 mod smtp;
@@ -41,6 +47,7 @@ pub mod support;
 mod sync;
 pub mod text;
 mod tls;
+pub mod ui_constants;
 
 pub use account::{
     Account, AccountId, AccountSyncSettings, AuthMethod, OAuth2Tokens, OAuthProvider, Security,
@@ -58,7 +65,9 @@ pub use config::{
 pub use credentials::{CredentialsStore, MemoryCredentials};
 pub use engine::Engine;
 pub use error::{Error, Result};
-pub use folder_selection::{has_real_folder, resolve_folder_index};
+pub use folder_selection::{
+    delete_needs_permanent_confirm, folder_is_user_managed, has_real_folder, resolve_folder_index,
+};
 pub use imap::validate_flag;
 pub use model::{
     AttachmentData, AttachmentMeta, Calendar, CalendarEvent, Contact, Folder, FolderId, FolderRole,
@@ -69,6 +78,8 @@ pub use model::{
 };
 
 pub use oauth::{PendingAuthorization, ProviderEndpoints, ResolvedEndpoints};
+pub use paging::{remaining_viewports, should_load_next_page};
+#[cfg(feature = "experimental")]
 pub use plugins::PluginSystem;
 pub use recovery::{SalvageReport, reset_local_cache};
 pub use store::{FolderUpsert, Store};

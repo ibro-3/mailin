@@ -79,11 +79,23 @@ fn body_from(message: &Message<'_>) -> ParsedBody {
     }
 }
 
+/// Maximum nesting depth of the PGP/MIME scan. A crafted message with
+/// thousands of tiny nested multiparts would otherwise recurse once per
+/// level and overflow the stack of the sync worker (a remote DoS).
+const MAX_MIME_DEPTH: usize = 32;
+
 /// Detect an OpenPGP/MIME wrapper and pull out the part the reader needs.
 ///
 /// Encrypted messages keep the armored ciphertext; signed messages keep the
 /// exact MIME entity plus the detached signature so it can be verified later.
 fn pgp_from_raw(raw: &[u8]) -> Option<ParsedPgp> {
+    pgp_from_raw_depth(raw, 0)
+}
+
+fn pgp_from_raw_depth(raw: &[u8], depth: usize) -> Option<ParsedPgp> {
+    if depth >= MAX_MIME_DEPTH {
+        return None;
+    }
     let text = std::str::from_utf8(raw).ok()?;
     // Some paths produce LF-only messages, so accept both separators; the
     // original bytes are kept for payload extraction (a signature must verify
@@ -102,9 +114,7 @@ fn pgp_from_raw(raw: &[u8]) -> Option<ParsedPgp> {
 
     if lower.contains("multipart/signed") {
         let boundary = header_parameter(headers, "boundary")?;
-        let marker = format!("--{boundary}");
-        let mut parts = body.split(&marker);
-        parts.next()?; // preamble
+        let mut parts = split_mime_parts(body, &boundary);
         let entity_part = parts.next()?;
         let entity = entity_part
             .strip_prefix("\r\n")
@@ -124,8 +134,7 @@ fn pgp_from_raw(raw: &[u8]) -> Option<ParsedPgp> {
     if lower.contains("multipart/")
         && let Some(boundary) = header_parameter(headers, "boundary")
     {
-        let marker = format!("--{boundary}");
-        for part in body.split(&marker) {
+        for part in split_mime_parts(body, &boundary) {
             let part = part.trim_start_matches(['\r', '\n']);
             let Some((part_headers, _)) = split_headers_body(part) else {
                 continue;
@@ -135,7 +144,7 @@ fn pgp_from_raw(raw: &[u8]) -> Option<ParsedPgp> {
                 || part_lower.contains("multipart/encrypted")
                 || part_lower.contains("multipart/signed")
                 || part_lower.contains("multipart/"))
-                && let Some(pgp) = pgp_from_raw(part.as_bytes())
+                && let Some(pgp) = pgp_from_raw_depth(part.as_bytes(), depth + 1)
             {
                 return Some(pgp);
             }
@@ -143,6 +152,101 @@ fn pgp_from_raw(raw: &[u8]) -> Option<ParsedPgp> {
     }
 
     None
+}
+
+/// Split a multipart body at its boundary, yielding the parts *after* each
+/// delimiter (the preamble before the first delimiter is skipped).
+///
+/// RFC 2046 §5.1.1: a boundary delimiter is a line that starts with
+/// `--boundary` at the beginning of a line — a boundary string appearing
+/// inside a part's content is not a delimiter. The naive `split("--b")`
+/// this replaces also cut on prefixes (`--b` inside `--bb`) and mid-line.
+fn split_mime_parts<'a>(body: &'a str, boundary: &str) -> impl Iterator<Item = &'a str> {
+    let marker = format!("--{boundary}");
+    let mut rest = body;
+    let mut started = false;
+    let mut finished = false;
+    std::iter::from_fn(move || {
+        if finished {
+            return None;
+        }
+        if !started {
+            // Find the first delimiter: at the start of the body or right
+            // after a line break; everything before it is the preamble.
+            let position = if is_delimiter_at(rest, 0, &marker) {
+                Some(0)
+            } else {
+                find_delimiter(rest, &marker)
+            };
+            let position = position?;
+            rest = &rest[position + marker.len()..];
+            started = true;
+            if rest.starts_with("--") {
+                // The first delimiter is already the close: no parts.
+                finished = true;
+                return None;
+            }
+        }
+        if rest.is_empty() {
+            return None;
+        }
+        Some(rest_up_to_next_delimiter(&mut rest, &marker, &mut finished))
+    })
+}
+
+/// True when `marker` at `at` is a real boundary delimiter: it starts a
+/// line and is followed by CRLF, LF, whitespace (transport padding) or the
+/// end of the body — so `--bb` is not a delimiter for boundary `b`.
+fn is_delimiter_at(text: &str, at: usize, marker: &str) -> bool {
+    if !text[at..].starts_with(marker) {
+        return false;
+    }
+    if at > 0 && text.as_bytes()[at - 1] != b'\n' {
+        return false;
+    }
+    match text.as_bytes().get(at + marker.len()) {
+        None => true,
+        Some(b'\r' | b'\n' | b' ' | b'\t') => true,
+        // The close delimiter `--boundary--`.
+        Some(b'-') => text[at + marker.len()..].starts_with("--"),
+        _ => false,
+    }
+}
+
+/// Index of the next line-start boundary delimiter, or `None`.
+fn find_delimiter(text: &str, marker: &str) -> Option<usize> {
+    let mut search = 0;
+    while let Some(offset) = text[search..].find(marker) {
+        let at = search + offset;
+        if is_delimiter_at(text, at, marker) {
+            return Some(at);
+        }
+        search = at + marker.len();
+    }
+    None
+}
+
+/// Cut `rest` at the next boundary delimiter, advancing `rest` past it.
+/// The returned part keeps its trailing CRLF (callers that need the exact
+/// entity strip it themselves). A close delimiter (`--boundary--`) ends
+/// the iteration.
+fn rest_up_to_next_delimiter<'a>(rest: &mut &'a str, marker: &str, finished: &mut bool) -> &'a str {
+    match find_delimiter(rest, marker) {
+        Some(at) => {
+            let part = &rest[..at];
+            let after = &rest[at + marker.len()..];
+            if after.starts_with("--") {
+                *finished = true;
+            }
+            *rest = after;
+            part
+        }
+        None => {
+            let part = *rest;
+            *rest = "";
+            part
+        }
+    }
 }
 
 /// Split a message or part into its header block and body, accepting both
@@ -168,9 +272,25 @@ fn split_headers_body(text: &str) -> Option<(&str, &str)> {
 }
 
 /// Value of a `; name="value"` (or `; name=value`) MIME parameter.
+///
+/// The name must start at a parameter boundary (start of the header value
+/// or after `;`/whitespace), so `xboundary=` does not match `boundary=`.
 fn header_parameter(headers: &str, name: &str) -> Option<String> {
     let lower = headers.to_ascii_lowercase();
-    let start = lower.find(&format!("{name}="))? + name.len() + 1;
+    let needle = format!("{name}=");
+    let mut search = 0;
+    let start = loop {
+        let at = lower[search..].find(&needle)? + search;
+        let boundary_ok = at == 0
+            || matches!(
+                lower.as_bytes()[at - 1],
+                b';' | b' ' | b'\t' | b'\r' | b'\n'
+            );
+        if boundary_ok {
+            break at + needle.len();
+        }
+        search = at + needle.len();
+    };
     let rest = &headers[start..];
     if let Some(stripped) = rest.strip_prefix('"') {
         let end = stripped.find('"')?;
@@ -428,6 +548,8 @@ mod tests {
     #[test]
     fn pgp_inside_a_nested_part_is_detected() {
         // The encrypted entity hides one level below the outer multipart.
+        // The middle wrapper uses a distinct boundary so the inner close
+        // delimiter (`--pgp--`) is not mistaken for its own (`--mid`).
         let inner = concat!(
             "Content-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=\"pgp\"\r\n",
             "\r\n",
@@ -441,14 +563,12 @@ mod tests {
             "-----BEGIN PGP MESSAGE-----\r\n",
             "BBBB\r\n",
             "-----END PGP MESSAGE-----\r\n",
-            "--pgp--"
+            "--pgp--\r\n"
         );
         let wrapped = format!(
             "Content-Type: multipart/mixed; boundary=\"outer\"\r\n\r\n--outer\r\n\
-             Content-Type: multipart/mixed; boundary=\"pgp-inner\"\r\n\r\n{inner}\r\n--outer--"
+             Content-Type: multipart/mixed; boundary=\"mid\"\r\n\r\n--mid\r\n{inner}--mid--\r\n--outer--"
         );
-        // Rebind the inner boundary so the nested scan can find it.
-        let wrapped = wrapped.replace("boundary=\"pgp\"", "boundary=\"pgp-inner\"");
         let (_, body) = parse_message(wrapped.as_bytes());
         let pgp = body.pgp.expect("nested pgp payload");
         assert_eq!(pgp.kind, PgpMimeKind::Encrypted);
@@ -514,5 +634,76 @@ mod tests {
         let (_, body) = parse_message(raw);
         assert!(body.text.as_deref().unwrap_or("").contains("Hello"));
         assert!(body.snippet.as_deref().unwrap_or("").contains("Hello"));
+    }
+
+    #[test]
+    fn deeply_nested_multipart_does_not_overflow_the_stack() {
+        // Regression: the PGP/MIME scan recursed once per nested multipart
+        // with no depth limit — a crafted message could kill the sync worker.
+        let mut raw =
+            String::from("-----BEGIN PGP MESSAGE-----\r\nAAAA\r\n-----END PGP MESSAGE-----\r\n");
+        for level in 0..2_000 {
+            raw = format!(
+                "Content-Type: multipart/mixed; boundary=\"b{level}\"\r\n\r\n--b{level}\r\n{raw}--b{level}--\r\n"
+            );
+        }
+        // Must return (None or Some) without panicking; the depth cap stops
+        // the scan long before the armored core.
+        let pgp = pgp_from_raw(raw.as_bytes());
+        assert!(pgp.is_none(), "the depth cap must stop the nested scan");
+    }
+
+    #[test]
+    fn boundary_parameter_is_not_matched_as_a_substring() {
+        // `xboundary=` must not satisfy a search for `boundary=`.
+        let headers = "Content-Type: multipart/mixed; xboundary=\"decoy\"; boundary=\"real\"";
+        assert_eq!(
+            header_parameter(headers, "boundary").as_deref(),
+            Some("real")
+        );
+        let only_decoy = "Content-Type: multipart/mixed; xboundary=\"decoy\"";
+        assert_eq!(header_parameter(only_decoy, "boundary"), None);
+    }
+
+    #[test]
+    fn boundary_string_inside_part_content_is_not_a_delimiter() {
+        // RFC 2046: only a line starting with --boundary delimits parts.
+        // The naive split cut mid-content and on prefix boundaries.
+        let body = "preamble\r\n--b\r\nContent-Type: text/plain\r\n\r\nline --b inside text\r\n--bb not a delimiter\r\n--b\r\nsecond part\r\n--b--\r\n";
+        let parts: Vec<&str> = split_mime_parts(body, "b").collect();
+        assert_eq!(parts.len(), 2, "parts: {parts:?}");
+        assert!(parts[0].contains("line --b inside text"));
+        assert!(parts[0].contains("--bb not a delimiter"));
+        assert!(parts[1].contains("second part"));
+    }
+
+    #[test]
+    fn signed_entity_with_boundary_text_in_content_still_verifies_shape() {
+        // The signed entity must keep its exact bytes (minus the leading
+        // CRLF) even when the body mentions the boundary string mid-line.
+        let raw = concat!(
+            "Content-Type: multipart/signed; protocol=\"application/pgp-signature\"; boundary=\"sig\"\r\n",
+            "\r\n",
+            "--sig\r\n",
+            "Content-Type: text/plain\r\n",
+            "\r\n",
+            "the text --sig stays inside\r\n",
+            "--sig\r\n",
+            "Content-Type: application/pgp-signature\r\n",
+            "\r\n",
+            "-----BEGIN PGP SIGNATURE-----\r\n",
+            "CCCC\r\n",
+            "-----END PGP SIGNATURE-----\r\n",
+            "--sig--\r\n"
+        );
+        let (_, body) = parse_message(raw.as_bytes());
+        let pgp = body.pgp.expect("signed payload");
+        assert_eq!(pgp.kind, PgpMimeKind::Signed);
+        assert!(pgp.payload.contains("the text --sig stays inside"));
+        assert!(
+            pgp.signature
+                .expect("signature")
+                .contains("BEGIN PGP SIGNATURE")
+        );
     }
 }

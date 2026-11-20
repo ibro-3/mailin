@@ -25,6 +25,34 @@ use sha2::{Digest, Sha256};
 use crate::account::{OAuth2Tokens, OAuthProvider};
 use crate::error::{Error, Result};
 
+/// Client IDs compiled into this build for providers with a shared Mailin
+/// application registration. Client IDs are public identifiers — PKCE and a
+/// loopback redirect keep the flow safe — so they can be embedded directly.
+///
+/// They are injected at build time rather than hard-coded so the source tree
+/// never contains a fake placeholder ID. Set `MAILIN_GOOGLE_CLIENT_ID` or
+/// `MAILIN_MICROSOFT_CLIENT_ID` when building to enable zero-configuration
+/// sign-in. A runtime environment variable of the same name still wins, which
+/// keeps BYO deployments and testing working.
+const BUILT_IN_GOOGLE_CLIENT_ID: &str = match option_env!("MAILIN_GOOGLE_CLIENT_ID") {
+    Some(id) => id,
+    None => "",
+};
+const BUILT_IN_MICROSOFT_CLIENT_ID: &str = match option_env!("MAILIN_MICROSOFT_CLIENT_ID") {
+    Some(id) => id,
+    None => "",
+};
+
+/// Resolve a client ID from a runtime override, falling back to the ID bundled
+/// at build time. Kept separate from the environment lookup so the precedence
+/// rule is easy to test without mutating process-wide environment variables.
+fn resolve_client_id(provider: OAuthProvider, runtime_override: Option<&str>) -> String {
+    match runtime_override {
+        Some(id) if !id.trim().is_empty() => id.to_owned(),
+        _ => provider.built_in_client_id().to_owned(),
+    }
+}
+
 /// Endpoint configuration for one provider.
 #[derive(Debug, Clone, Copy)]
 pub struct ProviderEndpoints {
@@ -117,29 +145,55 @@ impl OAuthProvider {
         }
     }
 
-    /// One-line guidance for the account wizard when no client ID is configured.
-    /// Mailin deliberately ships no shared client ID: each deployment registers
-    /// its own OAuth2 application, or the user pastes a public client ID.
+    /// Client ID bundled into this build for the provider, if any.
+    ///
+    /// Google and Microsoft have a shared Mailin registration; the other
+    /// providers keep the bring-your-own path.
+    pub const fn built_in_client_id(self) -> &'static str {
+        match self {
+            Self::Google => BUILT_IN_GOOGLE_CLIENT_ID,
+            Self::Microsoft => BUILT_IN_MICROSOFT_CLIENT_ID,
+            _ => "",
+        }
+    }
+
+    /// Whether this build can sign in without any client-ID setup.
+    pub const fn has_built_in_client_id(self) -> bool {
+        !self.built_in_client_id().is_empty()
+    }
+
+    /// One-line guidance for the account wizard.
+    ///
+    /// Builds with a bundled client ID say so; builds without one fall back to
+    /// the original "register your own" explanation.
     pub fn client_id_hint(self) -> String {
+        if self.has_built_in_client_id() {
+            return format!(
+                "Mailin includes a client ID for {}. No setup is needed — sign in \
+                 with your browser. You can override the ID in Advanced.",
+                self.label()
+            );
+        }
         let env = self.client_id_env();
         let registration = match self.client_id_registration_url() {
             "" => String::new(),
             url => format!(" Register your own application at {url}."),
         };
         format!(
-            "Mailin ships no shared OAuth2 client ID.{registration} Ask your mail \
-             administrator for one, or set {env} to pre-fill this field."
+            "This build has no shared client ID for {}.{registration} Ask your mail \
+             administrator for one, or set {env} to pre-fill this field.",
+            self.label()
         )
     }
 
-    /// Client ID from the environment, or an empty string when it is not set.
+    /// Client ID to pre-fill in the account dialog.
     ///
-    /// OAuth2 client IDs are public identifiers but each application registers
-    /// its own; shipping one in source is neither possible nor correct. The
-    /// account dialog lets the user paste one, and this helper provides the
-    /// default for deployments that configure it.
+    /// A runtime environment variable takes precedence over the ID compiled
+    /// into the binary; with neither set the result is empty and the user must
+    /// supply one (or the provider has no shared registration in this build).
     pub fn default_client_id(self) -> String {
-        std::env::var(self.client_id_env()).unwrap_or_default()
+        let from_env = std::env::var(self.client_id_env()).unwrap_or_default();
+        resolve_client_id(self, Some(&from_env))
     }
 
     /// Resolve the endpoints, honouring `MAILIN_OAUTH_*` overrides for custom
@@ -168,6 +222,11 @@ impl OAuthProvider {
                     .into(),
             ));
         }
+        // The token endpoint receives the authorization code and the PKCE
+        // verifier: it must be https. A plaintext override would ship both
+        // in cleartext. (Loopback http is only ever the redirect URI, which
+        // is built separately and never taken from the environment.)
+        validate_endpoint_urls(&auth_url, &token_url)?;
         Ok(ResolvedEndpoints {
             auth_url,
             token_url,
@@ -186,6 +245,24 @@ pub struct ResolvedEndpoints {
     pub scopes: String,
     pub extra_auth_params: &'static [(&'static str, &'static str)],
     pub loopback_host: &'static str,
+}
+
+/// Both endpoints must be https: the token endpoint receives the
+/// authorization code and the PKCE verifier, and the authorization URL
+/// carries the state and challenge. A plaintext `MAILIN_OAUTH_*` override
+/// would ship them in cleartext.
+fn validate_endpoint_urls(auth_url: &str, token_url: &str) -> Result<()> {
+    if !token_url.starts_with("https://") {
+        return Err(Error::OAuth(format!(
+            "the OAuth2 token endpoint must use https: {token_url}"
+        )));
+    }
+    if !auth_url.starts_with("https://") {
+        return Err(Error::OAuth(format!(
+            "the OAuth2 authorization endpoint must use https: {auth_url}"
+        )));
+    }
+    Ok(())
 }
 
 /// An authorization attempt that is waiting for the browser redirect.
@@ -213,8 +290,9 @@ impl PendingAuthorization {
     ) -> Result<Self> {
         if client_id.trim().is_empty() {
             return Err(Error::OAuth(
-                "an OAuth2 client ID is required: enter one in the account dialog \
-                 or set the provider's MAILIN_*_CLIENT_ID environment variable"
+                "an OAuth2 client ID is required: enter one in the account dialog, \
+                 set the provider's MAILIN_*_CLIENT_ID environment variable, or build \
+                 Mailin with a bundled client ID"
                     .into(),
             ));
         }
@@ -308,7 +386,16 @@ impl PendingAuthorization {
                 }
             };
             stream.set_nonblocking(false)?;
-            stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+            // Never read past the overall deadline: each accepted connection
+            // otherwise got a fresh 10 s, stretching the flow far beyond the
+            // timeout the caller asked for.
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(Error::OAuth(
+                    "timed out waiting for the browser to complete sign-in".into(),
+                ));
+            }
+            stream.set_read_timeout(Some(remaining.min(Duration::from_secs(10))))?;
 
             let request = match read_request(&mut stream) {
                 Ok(request) => request,
@@ -331,6 +418,22 @@ impl PendingAuthorization {
                 continue;
             }
 
+            // Validate `state` before acting on anything else in the
+            // callback: an `error` response from a stale tab or a local
+            // process must not be able to abort the pending sign-in.
+            let returned_state = params.get("state").map(String::as_str).unwrap_or_default();
+            if returned_state != self.state {
+                respond(
+                    &mut stream,
+                    false,
+                    "Sign-in failed",
+                    "The authorization response did not match this request.",
+                );
+                // A stale browser tab or a CSRF attempt: keep listening for
+                // the genuine response instead of aborting the flow.
+                continue;
+            }
+
             if let Some(error) = params.get("error") {
                 let description = params
                     .get("error_description")
@@ -345,19 +448,6 @@ impl PendingAuthorization {
                 let description: &str = &description[..cap];
                 respond(&mut stream, false, "Sign-in failed", description);
                 return Err(Error::OAuth(format!("authorization failed: {description}")));
-            }
-
-            let returned_state = params.get("state").map(String::as_str).unwrap_or_default();
-            if returned_state != self.state {
-                respond(
-                    &mut stream,
-                    false,
-                    "Sign-in failed",
-                    "The authorization response did not match this request.",
-                );
-                // A stale browser tab or a CSRF attempt: keep listening for
-                // the genuine response instead of aborting the flow.
-                continue;
             }
 
             let Some(code) = params.get("code") else {
@@ -606,12 +696,43 @@ mod tests {
 
     #[test]
     fn client_id_hints_name_the_provider_setup_path() {
-        let google = OAuthProvider::Google.client_id_hint();
-        assert!(google.contains("console.cloud.google.com"));
-        assert!(google.contains("MAILIN_GOOGLE_CLIENT_ID"));
+        let google = OAuthProvider::Google;
+        let hint = google.client_id_hint();
+        if google.has_built_in_client_id() {
+            assert!(hint.contains("includes a client ID"));
+        } else {
+            assert!(hint.contains("console.cloud.google.com"));
+            assert!(hint.contains("MAILIN_GOOGLE_CLIENT_ID"));
+        }
         let custom = OAuthProvider::Custom.client_id_hint();
         assert!(custom.contains("MAILIN_OAUTH_CLIENT_ID"));
         assert!(!custom.contains("https://"));
+    }
+
+    #[test]
+    fn resolve_client_id_prefers_a_runtime_override() {
+        assert_eq!(
+            resolve_client_id(OAuthProvider::Google, Some("  runtime-id  ")),
+            "  runtime-id  "
+        );
+    }
+
+    #[test]
+    fn resolve_client_id_falls_back_to_the_bundled_id() {
+        // An empty or missing override must fall through to the compile-time
+        // client ID (which may itself be empty in a BYO-only build).
+        let expected = OAuthProvider::Google.built_in_client_id();
+        assert_eq!(resolve_client_id(OAuthProvider::Google, None), expected);
+        assert_eq!(
+            resolve_client_id(OAuthProvider::Google, Some("  ")),
+            expected
+        );
+    }
+
+    #[test]
+    fn custom_provider_has_no_bundled_client_id() {
+        assert!(!OAuthProvider::Custom.has_built_in_client_id());
+        assert_eq!(OAuthProvider::Custom.built_in_client_id(), "");
     }
 
     #[test]
@@ -699,5 +820,45 @@ mod tests {
             crate::html::escape("\"><img src=x onerror=alert(1)>"),
             "&quot;&gt;&lt;img src=x onerror=alert(1)&gt;"
         );
+    }
+
+    #[test]
+    fn oauth_endpoints_must_be_https() {
+        // Regression: a plaintext MAILIN_OAUTH_TOKEN_URL override would ship
+        // the authorization code and PKCE verifier in cleartext.
+        let error = validate_endpoint_urls(
+            "https://auth.example/authorize",
+            "http://token.example/token",
+        )
+        .expect_err("plaintext token endpoint");
+        assert!(error.to_string().contains("https"));
+        let error = validate_endpoint_urls(
+            "http://auth.example/authorize",
+            "https://token.example/token",
+        )
+        .expect_err("plaintext auth endpoint");
+        assert!(error.to_string().contains("https"));
+        validate_endpoint_urls(
+            "https://auth.example/authorize",
+            "https://token.example/token",
+        )
+        .expect("https endpoints are accepted");
+    }
+
+    #[test]
+    fn oauth_tokens_debug_is_redacted() {
+        let tokens = OAuth2Tokens {
+            access_token: "super-secret-access".into(),
+            refresh_token: "super-secret-refresh".into(),
+            expires_at: 1_700_000_000,
+            provider: OAuthProvider::Google,
+            client_id: "public-client-id".into(),
+        };
+        let debug = format!("{tokens:?}");
+        assert!(!debug.contains("super-secret-access"));
+        assert!(!debug.contains("super-secret-refresh"));
+        assert!(debug.contains("[redacted]"));
+        // The public client id is not a secret and stays visible.
+        assert!(debug.contains("public-client-id"));
     }
 }

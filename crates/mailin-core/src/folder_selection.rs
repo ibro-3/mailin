@@ -29,6 +29,34 @@ pub fn has_real_folder(folders: &[Folder]) -> bool {
     folders.iter().any(|folder| !folder.id.is_virtual_ui())
 }
 
+/// Whether a delete of `message_folders` must be confirmed as permanent.
+///
+/// The engine permanently destroys a message whose *source* folder is Trash
+/// (`MoveTarget::Trash` with a Trash source), so the decision must use each
+/// message's own folder — never the folder selected in the UI. In the unified
+/// inbox or search results the selection spans folders, and a single Trash
+/// message in the batch makes the whole delete irreversible.
+///
+/// `role_of` resolves a folder id to its role; unknown folders resolve to
+/// `None` and are treated as non-permanent (the engine moves them to Trash).
+pub fn delete_needs_permanent_confirm(
+    message_folders: &[FolderId],
+    role_of: impl Fn(FolderId) -> Option<FolderRole>,
+) -> bool {
+    message_folders
+        .iter()
+        .any(|id| role_of(*id) == Some(FolderRole::Trash))
+}
+
+/// True when a folder may be renamed or deleted by the user.
+///
+/// Virtual UI rows (Unified Inbox, Outbox) and system-role folders (Inbox,
+/// Sent, Drafts, Trash, Junk, Archive) are managed by the server or the
+/// front-end; only user-created folders (`FolderRole::Other`) are editable.
+pub fn folder_is_user_managed(folder: &Folder) -> bool {
+    !folder.id.is_virtual_ui() && folder.role == FolderRole::Other
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -106,5 +134,62 @@ mod tests {
             outbox(),
             folder(1, FolderRole::Inbox, "INBOX")
         ]));
+    }
+
+    #[test]
+    fn delete_in_trash_folder_needs_confirm() {
+        let trash = FolderId(7);
+        let roles = |id: FolderId| (id == trash).then_some(FolderRole::Trash);
+        assert!(delete_needs_permanent_confirm(&[trash], roles));
+        assert!(delete_needs_permanent_confirm(&[trash, trash], roles));
+    }
+
+    #[test]
+    fn mixed_selection_with_one_trash_message_needs_confirm() {
+        // Unified inbox / search: the selected view is not Trash, but one
+        // message lives in Trash. The engine would destroy it permanently.
+        let inbox = FolderId(1);
+        let trash = FolderId(7);
+        let roles = |id: FolderId| {
+            Some(if id == trash {
+                FolderRole::Trash
+            } else {
+                FolderRole::Inbox
+            })
+        };
+        assert!(delete_needs_permanent_confirm(&[inbox, trash], roles));
+        assert!(delete_needs_permanent_confirm(&[trash, inbox], roles));
+        assert!(!delete_needs_permanent_confirm(&[inbox, inbox], roles));
+    }
+
+    #[test]
+    fn unknown_folder_does_not_force_confirm() {
+        assert!(!delete_needs_permanent_confirm(&[FolderId(99)], |_| None));
+        assert!(!delete_needs_permanent_confirm(&[], |_| None));
+    }
+
+    #[test]
+    fn only_real_other_folders_are_user_managed() {
+        assert!(folder_is_user_managed(&folder(
+            5,
+            FolderRole::Other,
+            "Projects"
+        )));
+        assert!(!folder_is_user_managed(&folder(
+            1,
+            FolderRole::Inbox,
+            "INBOX"
+        )));
+        assert!(!folder_is_user_managed(&folder(
+            7,
+            FolderRole::Trash,
+            "Trash"
+        )));
+        assert!(!folder_is_user_managed(&folder(
+            FolderId::UNIFIED_INBOX.0,
+            FolderRole::Other,
+            "Unified Inbox"
+        )));
+        assert!(!folder_is_user_managed(&outbox()));
     }
 }

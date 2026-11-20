@@ -588,8 +588,14 @@ fn retention_prunes_old_messages_and_bumps_the_watermark() {
 
     assert_eq!(store.count_messages(inbox).expect("count"), 3);
     assert_eq!(store.count_messages(sent).expect("count"), 1);
-    assert_eq!(store.prune_watermark(inbox).expect("watermark"), 2);
-    assert_eq!(store.prune_watermark(sent).expect("watermark"), 2);
+    assert_eq!(
+        store.pruned_uids(inbox).expect("pruned"),
+        std::collections::HashSet::from([1, 2])
+    );
+    assert_eq!(
+        store.pruned_uids(sent).expect("pruned"),
+        std::collections::HashSet::from([1, 2])
+    );
     assert_eq!(
         store
             .search(&account.id, "inbox", 10)
@@ -606,9 +612,53 @@ fn retention_prunes_old_messages_and_bumps_the_watermark() {
             .is_empty()
     );
 
-    // Reset clears the watermark.
+    // Reset clears the retention exclusions.
     store.reset_prune_watermark(inbox).expect("reset");
-    assert_eq!(store.prune_watermark(inbox).expect("watermark"), 0);
+    assert!(store.pruned_uids(inbox).expect("pruned").is_empty());
+}
+
+#[test]
+fn retention_excludes_only_the_exact_pruned_uids() {
+    // Regression: an old-dated message APPENDed with a high UID must not hide
+    // newer messages with lower UIDs. The old MAX(uid) watermark did.
+    let (store, account) = store_with_account();
+    let inbox = folder(&store, &account, "INBOX", FolderRole::Inbox);
+
+    // UID 500 carries an old date (an imported archive / Sent copy); UIDs
+    // 10 and 11 are recent messages that happen to have lower UIDs.
+    let mut old = message(inbox, 500, "imported archive");
+    old.received_at = 1_600_000_000;
+    store.upsert_message(&old).expect("old");
+    for uid in [10u32, 11] {
+        let mut recent = message(inbox, uid, &format!("recent {uid}"));
+        recent.received_at = 1_700_000_000;
+        store.upsert_message(&recent).expect("recent");
+    }
+
+    let cutoff = 1_650_000_000;
+    store
+        .prune_messages_older_than(&account.id, cutoff)
+        .expect("prune");
+
+    // Only UID 500 was discarded; the newer low-UID messages stay.
+    assert_eq!(
+        store.pruned_uids(inbox).expect("pruned"),
+        std::collections::HashSet::from([500])
+    );
+    assert_eq!(store.count_messages(inbox).expect("count"), 2);
+
+    // A full re-scan would re-import 10 and 11 if they were ever removed
+    // locally, but never 500. Simulate the sync filter directly.
+    let remote = std::collections::HashSet::from([10, 11, 500]);
+    let local: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let pruned = store.pruned_uids(inbox).expect("pruned");
+    let mut importable: Vec<u32> = remote
+        .iter()
+        .filter(|uid| !local.contains(*uid) && !pruned.contains(*uid))
+        .copied()
+        .collect();
+    importable.sort_unstable();
+    assert_eq!(importable, vec![10, 11]);
 }
 
 #[test]
@@ -663,6 +713,35 @@ fn outbox_gives_up_after_five_attempts() {
             assert!(entry.is_none(), "must stop after five attempts");
         }
     }
+}
+
+#[test]
+fn user_retry_requeues_an_exhausted_outbox_entry() {
+    // Regression: Retry used to flip the state back to queued without
+    // resetting `attempts`, so after five automatic failures the sender
+    // never picked the entry up again — a silent no-op.
+    let (store, account) = store_with_account();
+    let id = store
+        .enqueue_outbox(&account.id, b"raw", "{}")
+        .expect("enqueue");
+    for _ in 0..5 {
+        store
+            .set_outbox_state(id, OutboxState::Failed, Some("boom"))
+            .expect("fail");
+    }
+    assert!(
+        store.next_queued_outbox().expect("next").is_none(),
+        "exhausted entry must not be auto-retried"
+    );
+
+    assert!(store.requeue_outbox(id).expect("requeue"));
+    let entry = store
+        .next_queued_outbox()
+        .expect("next")
+        .expect("a user retry must make the entry sendable again");
+    assert_eq!(entry.id, id);
+    assert_eq!(entry.attempts, 0);
+    assert!(entry.last_error.is_none());
 }
 
 #[test]
@@ -1146,6 +1225,54 @@ fn thread_roots_group_replies_and_count_them() {
         .expect("replies");
     assert_eq!(replies.len(), 2);
     assert!(replies.iter().all(|m| m.thread_depth == 0)); // depth computed later
+}
+
+#[test]
+fn thread_root_reply_counts_are_correct_across_many_threads() {
+    // Regression: reply counts used to be computed with two queries per root
+    // (N+1 under the store mutex). One grouped query must give every root its
+    // own count, not a shared or zero value.
+    let (store, account) = store_with_account();
+    let inbox = folder(&store, &account, "INBOX", FolderRole::Inbox);
+
+    let mut uid = 1u32;
+    for thread in 0..25 {
+        let key = format!("root{thread}@example.com");
+        let mut root = NewMessage::new(inbox, uid);
+        uid += 1;
+        root.message_id = Some(key.clone());
+        root.subject = format!("Thread {thread}");
+        root.received_at = 1_700_000_000 + i64::from(uid);
+        store.upsert_message(&root).expect("root");
+        // Each thread gets a distinct number of replies (0..4).
+        for _ in 0..(thread % 5) {
+            let mut reply = NewMessage::new(inbox, uid);
+            uid += 1;
+            reply.message_id = Some(format!("m{uid}@example.com"));
+            reply.thread_key = Some(key.clone());
+            reply.thread_root_key = Some(key.clone());
+            reply.subject = "Re:".into();
+            reply.received_at = 1_700_000_000 + i64::from(uid);
+            store.upsert_message(&reply).expect("reply");
+        }
+    }
+
+    let roots = store.get_thread_roots(inbox, 100).expect("roots");
+    assert_eq!(roots.len(), 25);
+    for root in &roots {
+        let key = root.message_id.as_deref().expect("root message id");
+        let thread: u32 = key
+            .trim_start_matches("root")
+            .trim_end_matches("@example.com")
+            .parse()
+            .expect("thread number");
+        assert_eq!(
+            root.thread_reply_count,
+            thread % 5,
+            "wrong reply count for {key}"
+        );
+        assert_eq!(root.thread_depth, 0, "roots are depth 0");
+    }
 }
 
 #[test]

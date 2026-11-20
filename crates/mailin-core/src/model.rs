@@ -658,6 +658,20 @@ pub enum SignatureStatus {
     Error,
 }
 
+impl SignatureStatus {
+    /// User-facing label, shared by both front-ends. The invalid case is
+    /// deliberately explicit: a bare "invalid" understates the risk of
+    /// trusting a message whose signature failed to verify.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Valid => "Valid",
+            Self::Invalid => "Invalid — do not trust this message",
+            Self::UnknownKey => "Unknown key — cannot verify",
+            Self::Error => "Could not verify signature",
+        }
+    }
+}
+
 /// Kind of OpenPGP/MIME payload stored for a message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

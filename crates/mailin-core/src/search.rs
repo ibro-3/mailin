@@ -8,7 +8,6 @@
 //! - Plain terms fall through to FTS
 
 use crate::model::FolderId;
-use chrono::NaiveDate;
 
 /// Parsed search query with structured fields and free-text terms.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -176,14 +175,64 @@ fn apply_field(query: &mut SearchQuery, field: String, value: String) {
     }
 }
 
-/// Parse YYYY-MM-DD date to Unix timestamp (start of day UTC).
-fn parse_date(date_str: &str) -> Result<i64, chrono::ParseError> {
-    let date = NaiveDate::parse_from_str(date_str, "%Y-%m-%d")?;
-    Ok(date
-        .and_hms_opt(0, 0, 0)
-        .expect("midnight is a valid time")
-        .and_utc()
-        .timestamp())
+/// Parse a strict `YYYY-MM-DD` date into a Unix timestamp (start of day UTC).
+///
+/// A small, testable civil-date calculation replaces chrono here: search only
+/// needs one fixed format, and chrono is unmaintained (RUSTSEC-2026-0543).
+fn parse_date(date_str: &str) -> Result<i64, ()> {
+    let bytes = date_str.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return Err(());
+    }
+    let year = parse_digits(&bytes[0..4])?;
+    let month = parse_digits(&bytes[5..7])?;
+    let day = parse_digits(&bytes[8..10])?;
+    if !(1..=12).contains(&month) || day < 1 || day > days_in_month(year, month) {
+        return Err(());
+    }
+    Ok(days_from_civil(year, month, day) * 86_400)
+}
+
+fn parse_digits(bytes: &[u8]) -> Result<i64, ()> {
+    let mut value = 0i64;
+    for &byte in bytes {
+        if !byte.is_ascii_digit() {
+            return Err(());
+        }
+        value = value * 10 + i64::from(byte - b'0');
+    }
+    Ok(value)
+}
+
+fn is_leap_year(year: i64) -> bool {
+    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+}
+
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Days since 1970-01-01 for a proleptic Gregorian date.
+/// Howard Hinnant's `days_from_civil` algorithm, valid for all years.
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = year - i64::from(month <= 2);
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let month_zero_based = month + if month > 2 { -3 } else { 9 };
+    let day_of_year = (153 * month_zero_based + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
 }
 
 /// Build FTS query string from free-text terms.
@@ -211,6 +260,16 @@ pub fn build_fts_query(terms: &[String]) -> Option<String> {
     Some(escaped.join(" "))
 }
 
+/// Escape LIKE wildcards in user input so a search for `100%` or `a_b`
+/// matches those literal characters instead of acting as wildcards.
+/// Used with `ESCAPE '\'` in the generated clauses.
+fn like_escape(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
+}
+
 /// Build SQL WHERE clause for structured filters.
 /// Returns (sql_fragment, params).
 pub fn build_filter_where(filters: &SearchFilters) -> (String, Vec<Box<dyn rusqlite::ToSql>>) {
@@ -218,24 +277,24 @@ pub fn build_filter_where(filters: &SearchFilters) -> (String, Vec<Box<dyn rusql
     let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
 
     if let Some(ref from) = filters.from {
-        clauses.push("(m.from_addr LIKE ? OR m.from_name LIKE ?)");
-        params.push(Box::new(format!("%{}%", from)));
-        params.push(Box::new(format!("%{}%", from)));
+        clauses.push("(m.from_addr LIKE ? ESCAPE '\\' OR m.from_name LIKE ? ESCAPE '\\')");
+        params.push(Box::new(format!("%{}%", like_escape(from))));
+        params.push(Box::new(format!("%{}%", like_escape(from))));
     }
 
     if let Some(ref to) = filters.to {
-        clauses.push("m.to_addrs LIKE ?");
-        params.push(Box::new(format!("%{}%", to)));
+        clauses.push("m.to_addrs LIKE ? ESCAPE '\\'");
+        params.push(Box::new(format!("%{}%", like_escape(to))));
     }
 
     if let Some(ref subject) = filters.subject {
-        clauses.push("m.subject LIKE ?");
-        params.push(Box::new(format!("%{}%", subject)));
+        clauses.push("m.subject LIKE ? ESCAPE '\\'");
+        params.push(Box::new(format!("%{}%", like_escape(subject))));
     }
 
     if let Some(ref cc) = filters.cc {
-        clauses.push("m.cc_addrs LIKE ?");
-        params.push(Box::new(format!("%{}%", cc)));
+        clauses.push("m.cc_addrs LIKE ? ESCAPE '\\'");
+        params.push(Box::new(format!("%{}%", like_escape(cc))));
     }
 
     if let Some(has_att) = filters.has_attachment {
@@ -424,6 +483,17 @@ mod tests {
         assert!(sql.contains("instr"));
         // from_addr and from_name only (is_unread uses SQL expression without params)
         assert_eq!(params.len(), 2);
+    }
+
+    #[test]
+    fn parse_date_matches_epoch_and_rejects_invalid_dates() {
+        assert_eq!(parse_date("1970-01-01"), Ok(0));
+        assert_eq!(parse_date("2025-07-01"), Ok(1_751_328_000));
+        assert_eq!(parse_date("2000-02-29"), Ok(951_782_400));
+        assert!(parse_date("2023-02-29").is_err());
+        assert!(parse_date("2025-13-01").is_err());
+        assert!(parse_date("2025-1-01").is_err());
+        assert!(parse_date("not-a-date").is_err());
     }
 
     #[test]

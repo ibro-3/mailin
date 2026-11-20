@@ -139,6 +139,9 @@ pub fn show_preferences(
     ui::append(&main_panel, &accounts_panel)?;
     let encryption_panel = create_encryption_section(state, events)?;
     ui::append(&main_panel, &encryption_panel)?;
+    // Plugins are experimental; the page is built and shown only when the
+    // forwarding feature is enabled.
+    #[cfg(feature = "experimental")]
     let plugins_panel = create_plugins_section(state, events)?;
     let support_panel = create_support_section(state, &paths, events)?;
     ui::append(&main_panel, &support_panel)?;
@@ -159,6 +162,7 @@ pub fn show_preferences(
     ui::append(&advanced_panel, &reset_all)?;
     ui::append(&main_panel, &advanced_panel)?;
 
+    #[cfg(feature = "experimental")]
     ui::append(&main_panel, &plugins_panel)?;
 
     // Inline error line; shown when the configuration is rejected and the
@@ -198,6 +202,9 @@ pub fn show_preferences(
         let paths = paths.clone();
         let xaml_root = xaml_root.clone();
         let on_saved = Arc::clone(&on_saved);
+        // The confirmation's revoker joins the same set; clone the handle so
+        // the closure does not borrow `events` past the function body.
+        let confirm_events = events.clone();
         move || {
             let Ok(confirm) = mailin_winui_sys::ContentDialog::new() else {
                 return;
@@ -237,7 +244,9 @@ pub fn show_preferences(
             let paths = paths.clone();
             let dialog = dialog.clone();
             let on_saved = Arc::clone(&on_saved);
-            let _ = confirm.PrimaryButtonClick({
+            // EventRevoker unsubscribes on drop: keep the confirmation's
+            // subscription alive, or the reset button is inert.
+            match confirm.PrimaryButtonClick({
                 move |_, _| {
                     let defaults = Config::default();
                     if defaults.save(&paths).is_err() {
@@ -252,7 +261,12 @@ pub fn show_preferences(
                     on_saved();
                     let _ = dialog.Hide();
                 }
-            });
+            }) {
+                Ok(revoker) => confirm_events.keep(revoker),
+                Err(error) => {
+                    tracing::warn!(%error, "could not wire the reset confirmation");
+                }
+            }
             let _ = confirm.ShowAsync();
         }
     })?);
@@ -825,6 +839,7 @@ fn create_encryption_section(state: &Arc<AppState>, events: &ui::Revokers) -> Re
     Ok(panel)
 }
 
+#[cfg(feature = "experimental")]
 fn create_plugins_section(state: &Arc<AppState>, events: &ui::Revokers) -> Result<StackPanel> {
     let panel = ui::stack_md(mailin_winui_sys::Orientation::Vertical)?;
     ui::append(&panel, &ui::heading3("Plugins")?)?;

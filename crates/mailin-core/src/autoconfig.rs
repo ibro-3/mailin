@@ -230,6 +230,29 @@ mod tests {
     }
 
     #[test]
+    fn suggestions_never_downgrade_to_plaintext() {
+        // Autoconfig is the first security decision in the wizard. A provider
+        // suggestion must never silently pick Security::None — users who need
+        // plaintext for a local test server can still type it explicitly.
+        for preset in PROVIDER_PRESETS {
+            let suggestion = preset.suggestion();
+            assert!(
+                suggestion.imap_security != Security::None,
+                "{} suggests plaintext IMAP",
+                preset.label()
+            );
+            assert!(
+                suggestion.smtp_security != Security::None,
+                "{} suggests plaintext SMTP",
+                preset.label()
+            );
+        }
+        let fallback = suggest("ada@example.com").expect("fallback suggestion");
+        assert_eq!(fallback.imap_security, Security::Tls);
+        assert_eq!(fallback.smtp_security, Security::Tls);
+    }
+
+    #[test]
     fn unknown_domains_get_conventional_hosts() {
         let suggestion = suggest("ada@example.com").expect("suggestion");
         assert_eq!(suggestion.imap_host, "imap.example.com");

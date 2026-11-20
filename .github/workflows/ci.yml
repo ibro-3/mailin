@@ -56,6 +56,37 @@ jobs:
           appstreamcli validate --no-net packaging/flatpak/dev.mailin.Mailin.metainfo.xml
           desktop-file-validate packaging/flatpak/dev.mailin.Mailin.desktop
 
+  winui-cross-check:
+    name: WinUI cross-check (Windows GNU target)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+      - uses: Swatinem/rust-cache@v2
+      - name: Install mingw-w64
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64
+      - name: Cross-check the WinUI crate
+        run: cargo check -p mailin-winui --target x86_64-pc-windows-gnu
+
+  experimental:
+    name: Experimental feature compiles
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install GTK stack
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libgtk-4-dev libadwaita-1-dev libwebkitgtk-6.0-dev
+      - name: Check rules/CalDAV/plugins behind the feature flag
+        run: cargo xtask check-experimental
+
   flatpak:
     name: Flatpak bundle
     runs-on: ubuntu-24.04
@@ -129,39 +160,28 @@ jobs:
   integration-starttls:
     name: IMAP/SMTP integration (STARTTLS)
     runs-on: ubuntu-24.04
-    # GreenMail does not support STARTTLS at all
-    # (greenmail-mail-test/greenmail#135), so these tests cannot pass against
-    # any GreenMail build. Kept visible but non-blocking until a
-    # STARTTLS-capable test server exists.
-    continue-on-error: true
-    services:
-      greenmail:
-        image: greenmail/standalone:latest
-        ports:
-          - 3143:3143   # IMAP with STARTTLS
-          - 3025:3025   # SMTP with STARTTLS
-        env:
-          GREENMAIL_OPTS: >-
-            -Dgreenmail.setup.test.all
-            -Dgreenmail.hostname=0.0.0.0
-            -Dgreenmail.users=ada:correct-horse@example.com
+    # Self-contained in-process server with a locally signed CA; no Docker
+    # service and no `continue-on-error`. The test rejects authentication
+    # before STARTTLS, so it proves the upgrade actually happened.
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Wait for IMAP (STARTTLS)
-        run: |
-          for i in $(seq 1 40); do
-            if (exec 3<>/dev/tcp/127.0.0.1/3143) 2>/dev/null; then
-              echo "IMAP (STARTTLS) is up"; break
-            fi
-            sleep 2
-          done
       - name: Integration tests (STARTTLS)
-        env:
-          MAILIN_IT_IMAP_STARTTLS_ADDR: 127.0.0.1:3143
-          MAILIN_IT_SMTP_STARTTLS_ADDR: 127.0.0.1:3025
-        run: cargo test -p mailin-core --test imap_it_starttls -- --ignored --nocapture
+        run: cargo test -p mailin-core --test imap_it_starttls -- --nocapture
+
+  integration-engine:
+    name: Engine sync integration (fake IMAP server)
+    runs-on: ubuntu-24.04
+    # Self-contained in-process IMAP server on its own runtime; no Docker.
+    # Covers folder discovery, header sync, server-side deletion detection,
+    # UIDVALIDITY resets and flag propagation through the real engine.
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Integration tests (engine)
+        run: cargo test -p mailin-core --test engine_it -- --nocapture
 
   windows:
     name: Windows build and tests

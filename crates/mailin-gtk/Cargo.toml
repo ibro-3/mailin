@@ -12,6 +12,12 @@ authors.workspace = true
 name = "mailin"
 path = "src/main.rs"
 
+[features]
+default = []
+# Forwarded from the core: rules/CalDAV/Lua plugins have no shipped UI, so
+# their preference pages are hidden in release builds.
+experimental = ["mailin-core/experimental"]
+
 [dependencies]
 mailin-core.workspace = true
 anyhow.workspace = true

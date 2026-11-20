@@ -21,9 +21,16 @@ unmaintained = "workspace"
 # device, not a network-threat model with attacker-chosen ciphertexts. Revisit
 # when RustCrypto ships a fix or we can drop crypto-rust for crypto-nettle/
 # crypto-openssl.
+#
+# Both exceptions are time-boxed and owned, so they cannot become permanent:
+#   owner: Mailin maintainers
+#   review by: 2027-02-01 (or the 0.2.0 release, whichever comes first)
+#   tracking: RELEASE_BLOCKERS.md -> "Security paths" (replace with a GitHub
+#             issue URL once one is opened)
+# New advisories still fail the check.
 ignore = [
-  { id = "RUSTSEC-2023-0071", reason = "rsa has no patched release (even 0.10.0-rc); local-keyring decryption only" },
-  { id = "RUSTSEC-2026-0387", reason = "crypto-bigint no patched release for this line; via rsa/elliptic-curve" },
+  { id = "RUSTSEC-2023-0071", reason = "Owner: maintainers; review by 2027-02-01; tracking: RELEASE_BLOCKERS.md. rsa has no patched release (even 0.10.0-rc); local-keyring decryption only" },
+  { id = "RUSTSEC-2026-0387", reason = "Owner: maintainers; review by 2027-02-01; tracking: RELEASE_BLOCKERS.md. crypto-bigint has no patched release for this line; via rsa/elliptic-curve" },
 ]
 
 [licenses]

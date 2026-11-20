@@ -13,6 +13,35 @@ use crate::model::OutgoingEnvelope;
 
 const SEND_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Resolve the SMTP credentials for an account.
+///
+/// An OAuth2 account must never fall back to password LOGIN: if no access
+/// token is available, authentication fails instead of downgrading (the
+/// same rule the IMAP side enforces in `oauth2_access_token`). The engine
+/// guards this upstream too, but `send`/`test_connection` are the last line
+/// of defense and must not silently send a password for an OAuth2 account.
+fn smtp_credentials(settings: &ServerSettings, password: &str) -> Result<(Credentials, bool)> {
+    if settings.auth_method == AuthMethod::OAuth2 {
+        if settings.oauth2.access_token.is_empty() {
+            return Err(Error::OAuth(
+                "OAuth2 access token not configured for this account".into(),
+            ));
+        }
+        Ok((
+            Credentials::new(
+                settings.username.clone(),
+                settings.oauth2.access_token.clone(),
+            ),
+            true,
+        ))
+    } else {
+        Ok((
+            Credentials::new(settings.username.clone(), password.to_owned()),
+            false,
+        ))
+    }
+}
+
 /// Submit a raw RFC 5322 message. The envelope is supplied separately so that
 /// `Bcc` recipients are honoured without the header leaking to other people.
 pub(crate) async fn send(
@@ -29,30 +58,17 @@ pub(crate) async fn send(
         Security::None => Tls::None,
     };
 
-    let transport: AsyncSmtpTransport<Tokio1Executor> =
-        if settings.auth_method == AuthMethod::OAuth2 && !settings.oauth2.access_token.is_empty() {
-            // Use XOAUTH2 authentication
-            let credentials = Credentials::new(
-                settings.username.clone(),
-                settings.oauth2.access_token.clone(),
-            );
-            AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(settings.host.as_str())
-                .port(settings.port)
-                .credentials(credentials)
-                .authentication(vec![Mechanism::Xoauth2])
-                .tls(tls)
-                .timeout(Some(SEND_TIMEOUT))
-                .build()
-        } else {
-            // Use traditional password authentication
-            let credentials = Credentials::new(settings.username.clone(), password.to_owned());
-            AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(settings.host.as_str())
-                .port(settings.port)
-                .credentials(credentials)
-                .tls(tls)
-                .timeout(Some(SEND_TIMEOUT))
-                .build()
-        };
+    let (credentials, xoauth2) = smtp_credentials(settings, password)?;
+    let mut builder =
+        AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(settings.host.as_str())
+            .port(settings.port)
+            .credentials(credentials)
+            .tls(tls)
+            .timeout(Some(SEND_TIMEOUT));
+    if xoauth2 {
+        builder = builder.authentication(vec![Mechanism::Xoauth2]);
+    }
+    let transport: AsyncSmtpTransport<Tokio1Executor> = builder.build();
 
     let from: Address = outgoing
         .from
@@ -89,30 +105,17 @@ pub(crate) async fn test_connection(settings: &ServerSettings, password: &str) -
         Security::None => Tls::None,
     };
 
-    let transport: AsyncSmtpTransport<Tokio1Executor> =
-        if settings.auth_method == AuthMethod::OAuth2 && !settings.oauth2.access_token.is_empty() {
-            // Use XOAUTH2 authentication
-            let credentials = Credentials::new(
-                settings.username.clone(),
-                settings.oauth2.access_token.clone(),
-            );
-            AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(settings.host.as_str())
-                .port(settings.port)
-                .credentials(credentials)
-                .authentication(vec![Mechanism::Xoauth2])
-                .tls(tls)
-                .timeout(Some(SEND_TIMEOUT))
-                .build()
-        } else {
-            // Use traditional password authentication
-            let credentials = Credentials::new(settings.username.clone(), password.to_owned());
-            AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(settings.host.as_str())
-                .port(settings.port)
-                .credentials(credentials)
-                .tls(tls)
-                .timeout(Some(SEND_TIMEOUT))
-                .build()
-        };
+    let (credentials, xoauth2) = smtp_credentials(settings, password)?;
+    let mut builder =
+        AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(settings.host.as_str())
+            .port(settings.port)
+            .credentials(credentials)
+            .tls(tls)
+            .timeout(Some(SEND_TIMEOUT));
+    if xoauth2 {
+        builder = builder.authentication(vec![Mechanism::Xoauth2]);
+    }
+    let transport: AsyncSmtpTransport<Tokio1Executor> = builder.build();
 
     // Test the connection by sending a NOOP command
     let _ = transport
@@ -157,5 +160,35 @@ mod tests {
             outgoing.recipients(),
             vec!["grace@example.com", "carol@example.com", "dave@example.com"]
         );
+    }
+
+    #[test]
+    fn oauth2_without_a_token_is_an_error_not_a_password_fallback() {
+        // Regression: an OAuth2 account with an empty token used to fall
+        // through to password LOGIN, sending whatever secret was in the
+        // password slot. IMAP refuses this; SMTP must too.
+        let mut settings = ServerSettings::smtp_starttls("smtp.example.com", "ada");
+        settings.auth_method = AuthMethod::OAuth2;
+        let error = smtp_credentials(&settings, "some-password").expect_err("no token");
+        assert!(
+            error.to_string().contains("access token not configured"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn oauth2_with_a_token_uses_xoauth2() {
+        let mut settings = ServerSettings::smtp_starttls("smtp.example.com", "ada");
+        settings.auth_method = AuthMethod::OAuth2;
+        settings.oauth2.access_token = "token-123".into();
+        let (_, xoauth2) = smtp_credentials(&settings, "unused").expect("credentials");
+        assert!(xoauth2);
+    }
+
+    #[test]
+    fn password_accounts_use_password_auth() {
+        let settings = ServerSettings::smtp_starttls("smtp.example.com", "ada");
+        let (_, xoauth2) = smtp_credentials(&settings, "secret").expect("credentials");
+        assert!(!xoauth2);
     }
 }

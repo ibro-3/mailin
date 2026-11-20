@@ -3,8 +3,9 @@
 use crate::error::{Error, Result};
 use crate::model::CalendarEvent;
 use base64::Engine;
-use chrono::{NaiveDate, NaiveDateTime, TimeZone, Utc};
 use http::Method;
+use jiff::civil::{Date, DateTime};
+use jiff::tz::TimeZone;
 use std::collections::HashMap;
 use ureq::Agent;
 use xmltree::Element;
@@ -472,36 +473,36 @@ fn parse_datetime(value: &str, params: &HashMap<String, Vec<String>>) -> Option<
         .is_some_and(|v| v.iter().any(|val| val == "DATE"));
 
     if let Some(stripped) = value.strip_suffix('Z') {
-        NaiveDateTime::parse_from_str(stripped, "%Y%m%dT%H%M%S")
+        DateTime::strptime("%Y%m%dT%H%M%S", stripped)
             .ok()
-            .map(|dt| Utc.from_utc_datetime(&dt).timestamp())
+            .and_then(|dt| dt.to_zoned_datetime(TimeZone::UTC).ok())
+            .map(|zoned| zoned.timestamp().as_second())
     } else if is_date || value.len() == 8 {
-        NaiveDate::parse_from_str(value, "%Y%m%d").ok().map(|d| {
-            d.and_hms_opt(0, 0, 0)
-                .expect("midnight is a valid time")
-                .and_utc()
-                .timestamp()
-        })
+        Date::strptime("%Y%m%d", value)
+            .ok()
+            .and_then(|date| date.to_zoned_datetime(TimeZone::UTC).ok())
+            .map(|zoned| zoned.timestamp().as_second())
     } else if let Some(tzid) = params.get("TZID").and_then(|v| v.first()) {
         // A TZID-qualified datetime is wall-clock time in that zone (RFC 5545
         // §3.3.5); convert it to UTC instead of reading it as UTC.
-        match tzid.parse::<chrono_tz::Tz>() {
-            Ok(tz) => {
-                let naive = NaiveDateTime::parse_from_str(value, "%Y%m%dT%H%M%S").ok()?;
-                let local = tz.from_local_datetime(&naive).single()?;
-                Some(local.with_timezone(&Utc).timestamp())
-            }
+        match TimeZone::get(tzid) {
+            Ok(tz) => DateTime::strptime("%Y%m%dT%H%M%S", value)
+                .ok()
+                .and_then(|naive| naive.to_zoned_datetime(tz).ok())
+                .map(|zoned| zoned.timestamp().as_second()),
             Err(_) => {
                 tracing::warn!(tzid = %tzid, "unknown TZID; falling back to UTC");
-                NaiveDateTime::parse_from_str(value, "%Y%m%dT%H%M%S")
+                DateTime::strptime("%Y%m%dT%H%M%S", value)
                     .ok()
-                    .map(|dt| Utc.from_utc_datetime(&dt).timestamp())
+                    .and_then(|dt| dt.to_zoned_datetime(TimeZone::UTC).ok())
+                    .map(|zoned| zoned.timestamp().as_second())
             }
         }
     } else {
-        NaiveDateTime::parse_from_str(value, "%Y%m%dT%H%M%S")
+        DateTime::strptime("%Y%m%dT%H%M%S", value)
             .ok()
-            .map(|dt| Utc.from_utc_datetime(&dt).timestamp())
+            .and_then(|dt| dt.to_zoned_datetime(TimeZone::UTC).ok())
+            .map(|zoned| zoned.timestamp().as_second())
     }
 }
 

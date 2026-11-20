@@ -15,7 +15,7 @@ const CID_PREFIX: &str = "cid:";
 /// The range covers the whole element including the angle brackets.
 /// Comments and raw-text elements (`<script>`, `<style>`, …) are skipped,
 /// so markup that only looks like an image is not mistaken for one.
-fn img_elements(html: &str) -> Vec<(usize, usize)> {
+pub(crate) fn img_elements(html: &str) -> Vec<(usize, usize)> {
     let bytes = html.as_bytes();
     let mask = structural_mask(bytes);
     let mut elements = Vec::new();
@@ -82,7 +82,7 @@ fn attr_values(tag: &str, attr: &str) -> Vec<String> {
 ///
 /// The prefix is matched case-insensitively and the id may be wrapped in
 /// angle brackets (`cid:<id>`) as some mailers write it.
-fn cid_content_id(value: &str) -> Option<String> {
+pub(crate) fn cid_content_id(value: &str) -> Option<String> {
     let trimmed = value.trim();
     if trimmed.len() < CID_PREFIX.len()
         || !trimmed[..CID_PREFIX.len()].eq_ignore_ascii_case(CID_PREFIX)

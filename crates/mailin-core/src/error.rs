@@ -59,6 +59,7 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+#[cfg(feature = "experimental")]
 impl From<mlua::Error> for Error {
     fn from(e: mlua::Error) -> Self {
         Error::Plugin(e.to_string())

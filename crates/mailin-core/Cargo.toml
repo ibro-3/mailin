@@ -11,9 +11,15 @@ authors.workspace = true
 [features]
 default = ["keyring"]
 keyring = ["dep:keyring"]
+# Rules, CalDAV and Lua plugins are present in the tree but have no shipped UI.
+# Off by default so release builds do not link their heavy dependencies.
+experimental = ["dep:mlua", "dep:reqwest", "dep:regex", "dep:jiff"]
 
 [dependencies]
 async-imap = { version = "0.12", default-features = false, features = ["runtime-tokio"] }
+# Parser-based HTML allowlist sanitizer for the composer (html5ever tree
+# construction, not string scanning — immune to mutation-XSS by design).
+ammonia = "4"
 base64.workspace = true
 directories.workspace = true
 either = "1.9"
@@ -49,19 +55,21 @@ tracing-subscriber.workspace = true
 zip.workspace = true
 ureq = { version = "3", default-features = false, features = ["rustls", "json"] }
 uuid.workspace = true
-regex = "1"
+regex = { version = "1", optional = true }
 sequoia-openpgp = { version = "2", default-features = false, features = ["crypto-rust", "allow-experimental-crypto", "allow-variable-time-crypto"] }
 base32 = "0.5"
-chrono = { version = "0.4", features = ["serde"] }
-chrono-tz = "0.10"
-ical = "0.10"
-mlua = { version = "0.10", features = ["luau", "serialize", "async", "send"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "blocking"] }
+mlua = { version = "0.10", features = ["luau", "serialize", "async", "send"], optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "blocking"], optional = true }
 mailparse = "0.18.0"
+jiff = { version = "1", default-features = false, features = ["std", "tzdb-bundle-always"], optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true
 mail-parser = { version = "0.11", features = ["full_encoding"] }
+# Sanitizer tests re-parse the output with a real HTML parser (the same tree
+# construction a browser uses) instead of asserting on string absence.
+html5ever = "0.40"
+markup5ever_rcdom = "0.40"
 
 [lints]
 workspace = true

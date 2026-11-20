@@ -630,71 +630,76 @@ pub fn show_preferences(
     encryption_page.add(&pgp_group);
     dialog.add(&encryption_page);
 
-    // Plugins page: manage Lua plugins.
-    let plugins_page = adw::PreferencesPage::new();
-    plugins_page.set_title("Plugins");
-    plugins_page.set_icon_name(Some("application-x-addon-symbolic"));
+    // Plugins are experimental and have no shipped UI: only build the page
+    // when the forwarding feature is enabled.
+    #[cfg(feature = "experimental")]
+    {
+        // Plugins page: manage Lua plugins.
+        let plugins_page = adw::PreferencesPage::new();
+        plugins_page.set_title("Plugins");
+        plugins_page.set_icon_name(Some("application-x-addon-symbolic"));
 
-    let plugins_group = adw::PreferencesGroup::builder()
+        let plugins_group = adw::PreferencesGroup::builder()
         .title("Installed Plugins")
         .description(
             "Lua plugins extend Mailin with custom functionality. Enable or disable plugins here.",
         )
         .build();
 
-    let group_for_plugins = plugins_group.clone();
-    let mailin_for_plugins = std::sync::Arc::clone(&app.mailin);
-    // The plugin list reads the store: run it on a worker.
-    crate::background::spawn_async(
-        {
-            let mailin = std::sync::Arc::clone(&mailin_for_plugins);
-            move |runtime| runtime.block_on(mailin.list_plugins())
-        },
-        move |result| {
-            let Ok(plugins) = result else {
-                return;
-            };
-            if plugins.is_empty() {
-                let row = adw::ActionRow::builder()
-                    .title("No plugins installed")
-                    .subtitle("Place plugin directories in the plugins folder to install them.")
-                    .build();
-                group_for_plugins.add(&row);
-            } else {
-                for plugin in plugins {
+        let group_for_plugins = plugins_group.clone();
+        let mailin_for_plugins = std::sync::Arc::clone(&app.mailin);
+        // The plugin list reads the store: run it on a worker.
+        crate::background::spawn_async(
+            {
+                let mailin = std::sync::Arc::clone(&mailin_for_plugins);
+                move |runtime| runtime.block_on(mailin.list_plugins())
+            },
+            move |result| {
+                let Ok(plugins) = result else {
+                    return;
+                };
+                if plugins.is_empty() {
                     let row = adw::ActionRow::builder()
-                        .title(&plugin.name)
-                        .subtitle(format!("v{} · {}", plugin.version, plugin.source_path))
+                        .title("No plugins installed")
+                        .subtitle("Place plugin directories in the plugins folder to install them.")
                         .build();
-                    let toggle = gtk::Switch::new();
-                    toggle.set_active(plugin.enabled);
-                    toggle.set_valign(gtk::Align::Center);
-                    row.add_suffix(&toggle);
-
-                    let mailin = std::sync::Arc::clone(&mailin_for_plugins);
-                    let name = plugin.name.clone();
-                    toggle.connect_state_set(move |_, enabled| {
-                        // Enabling a plugin writes to the store: keep it off
-                        // the UI thread.
-                        let mailin = std::sync::Arc::clone(&mailin);
-                        let name = name.clone();
-                        crate::background::spawn_async(
-                            move |runtime| {
-                                runtime.block_on(mailin.set_plugin_enabled(&name, enabled))
-                            },
-                            |_| {},
-                        );
-                        gtk::glib::Propagation::Proceed
-                    });
-
                     group_for_plugins.add(&row);
-                }
-            }
-        },
-    );
+                } else {
+                    for plugin in plugins {
+                        let row = adw::ActionRow::builder()
+                            .title(&plugin.name)
+                            .subtitle(format!("v{} · {}", plugin.version, plugin.source_path))
+                            .build();
+                        let toggle = gtk::Switch::new();
+                        toggle.set_active(plugin.enabled);
+                        toggle.set_valign(gtk::Align::Center);
+                        row.add_suffix(&toggle);
 
-    plugins_page.add(&plugins_group);
-    dialog.add(&plugins_page);
+                        let mailin = std::sync::Arc::clone(&mailin_for_plugins);
+                        let name = plugin.name.clone();
+                        toggle.connect_state_set(move |_, enabled| {
+                            // Enabling a plugin writes to the store: keep it off
+                            // the UI thread.
+                            let mailin = std::sync::Arc::clone(&mailin);
+                            let name = name.clone();
+                            crate::background::spawn_async(
+                                move |runtime| {
+                                    runtime.block_on(mailin.set_plugin_enabled(&name, enabled))
+                                },
+                                |_| {},
+                            );
+                            gtk::glib::Propagation::Proceed
+                        });
+
+                        group_for_plugins.add(&row);
+                    }
+                }
+            },
+        );
+
+        plugins_page.add(&plugins_group);
+        dialog.add(&plugins_page);
+    }
 
     // About page: application information, support actions and a
     // preferences reset (B1/B2).

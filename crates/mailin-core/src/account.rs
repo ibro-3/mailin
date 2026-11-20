@@ -93,7 +93,7 @@ pub enum OAuthProvider {
 /// The access token is intentionally not persisted to disk (`serde(skip)`):
 /// only the long-lived refresh token is stored, and the access token is
 /// refreshed from it on every startup and before each connection.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OAuth2Tokens {
     /// Access token for XOAUTH2 authentication.
@@ -107,6 +107,20 @@ pub struct OAuth2Tokens {
     pub provider: OAuthProvider,
     /// Public OAuth2 client identifier used to obtain the tokens.
     pub client_id: String,
+}
+
+/// Redacted: a stray `{:?}` of an account in a log must never leak the
+/// bearer or refresh token.
+impl fmt::Debug for OAuth2Tokens {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OAuth2Tokens")
+            .field("access_token", &"[redacted]")
+            .field("refresh_token", &"[redacted]")
+            .field("expires_at", &self.expires_at)
+            .field("provider", &self.provider)
+            .field("client_id", &self.client_id)
+            .finish()
+    }
 }
 
 impl OAuth2Tokens {

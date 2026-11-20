@@ -133,6 +133,33 @@ pub(crate) struct RemoteHeader {
     pub parsed: ParsedHeader,
 }
 
+/// What the server told us outside of commands since the last drain.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct UnsolicitedSummary {
+    /// EXISTS/RECENT: the mailbox content changed (usually new mail).
+    pub new_data: bool,
+    /// EXPUNGE/VANISHED: messages were permanently removed.
+    pub expunged: bool,
+    /// Unsolicited FETCH: flags changed on existing messages.
+    pub flags_changed: bool,
+}
+
+/// Choose the XOAUTH2 bearer token for an OAuth2 account.
+///
+/// `password` is the caller's secret slot (the engine puts the current access
+/// token there). It is never used for a plaintext LOGIN on an OAuth2 account:
+/// if neither source has a token, authentication fails instead of downgrading.
+fn oauth2_access_token<'a>(stored: &'a str, password: &'a str) -> Result<&'a str> {
+    let token = if !stored.is_empty() { stored } else { password };
+    if token.is_empty() {
+        Err(Error::OAuth(
+            "OAuth2 access token not configured for this account".into(),
+        ))
+    } else {
+        Ok(token)
+    }
+}
+
 pub(crate) struct ImapSession {
     inner: Session<ImapStream>,
     condstore: bool,
@@ -177,11 +204,30 @@ impl ImapSession {
             )),
             Security::StartTls => {
                 let mut client = async_imap::Client::new(ImapStream::Plain(tcp));
-                // Consume the server greeting before sending STARTTLS.
-                client
+                // Consume the server greeting before sending STARTTLS, and
+                // require `* OK`: a `* BYE` means the server is refusing us,
+                // and `* PREAUTH` claims we are already authenticated — both
+                // must fail loudly instead of proceeding into the upgrade.
+                let greeting = client
                     .read_response()
                     .await
                     .map_err(|e| Error::Imap(format!("could not read greeting: {e}")))?;
+                match greeting.as_ref().map(|data| data.parsed()) {
+                    Some(async_imap::imap_proto::Response::Data {
+                        status: async_imap::imap_proto::Status::Ok,
+                        ..
+                    }) => {}
+                    Some(_) => {
+                        return Err(Error::Imap(
+                            "the server greeting was not * OK; refusing to continue".into(),
+                        ));
+                    }
+                    None => {
+                        return Err(Error::Imap(
+                            "the server closed the connection before the greeting".into(),
+                        ));
+                    }
+                }
                 client
                     .run_command_and_check_ok("STARTTLS", None)
                     .await
@@ -197,17 +243,9 @@ impl ImapSession {
 
         // Authenticate based on the configured method
         let mut session = if settings.auth_method == AuthMethod::OAuth2 {
-            // Prefer the token stored on the settings; fall back to the caller's
-            // secret (the engine passes the current access token there). Never
-            // silently fall back to plaintext LOGIN for an OAuth2 account: an
-            // empty token is a configuration error, not a password prompt.
-            let stored = &settings.oauth2.access_token;
-            let token = if !stored.is_empty() { stored } else { password };
-            if token.is_empty() {
-                return Err(Error::OAuth(
-                    "OAuth2 access token not configured for this account".into(),
-                ));
-            }
+            // Prefer the stored token, then the caller's secret slot. An
+            // empty token is a configuration error, never a plaintext LOGIN.
+            let token = oauth2_access_token(&settings.oauth2.access_token, password)?;
             let authenticator = Xoauth2Authenticator {
                 user: settings.username.clone(),
                 access_token: token.to_owned(),
@@ -270,6 +308,41 @@ impl ImapSession {
         self.condstore
     }
 
+    /// Drain the server's unsolicited responses (EXISTS / EXPUNGE / FETCH /
+    /// VANISHED) that arrived outside a command.
+    ///
+    /// The channel is bounded; if it is never read, notifications are dropped
+    /// silently and deletions made by other clients go unnoticed until the
+    /// next full sync. Returns whether an expunge/vanish was reported, so the
+    /// caller can run a deletion-aware refresh of the selected mailbox.
+    pub(crate) fn drain_unsolicited(&mut self) -> UnsolicitedSummary {
+        let mut summary = UnsolicitedSummary::default();
+        while let Ok(response) = self.inner.unsolicited_responses.try_recv() {
+            match response {
+                async_imap::types::UnsolicitedResponse::Exists(_)
+                | async_imap::types::UnsolicitedResponse::Recent(_) => {
+                    summary.new_data = true;
+                }
+                async_imap::types::UnsolicitedResponse::Expunge(_) => {
+                    summary.expunged = true;
+                }
+                async_imap::types::UnsolicitedResponse::Other(data) => {
+                    use async_imap::imap_proto::Response;
+                    match data.parsed() {
+                        Response::Expunge(_) => summary.expunged = true,
+                        Response::Vanished { uids, .. } if !uids.is_empty() => {
+                            summary.expunged = true;
+                        }
+                        Response::Fetch(_, _) => summary.flags_changed = true,
+                        _ => {}
+                    }
+                }
+                async_imap::types::UnsolicitedResponse::Status { .. } => {}
+            }
+        }
+        summary
+    }
+
     pub fn supports_idle(&self) -> bool {
         self.idle
     }
@@ -325,10 +398,13 @@ impl ImapSession {
     }
 
     pub async fn select(&mut self, mailbox: &str) -> Result<Mailbox> {
+        // Mailbox names are stored decoded (Unicode); the wire wants
+        // Modified UTF-7 (RFC 3501 §5.1.3), exactly like CREATE/APPEND.
+        let wire = decode::mutf7_encode(mailbox);
         let result = if self.condstore {
-            self.inner.select_condstore(mailbox).await
+            self.inner.select_condstore(&wire).await
         } else {
-            self.inner.select(mailbox).await
+            self.inner.select(&wire).await
         };
         result.map_err(|e| Error::Imap(format!("SELECT {mailbox} failed: {e}")))
     }
@@ -400,13 +476,50 @@ impl ImapSession {
 
     /// Fetch flags for a specific set of UIDs, used by the MODSEQ flag-delta sync.
     pub async fn fetch_flags_for_uids(&mut self, uids: &[u32]) -> Result<Vec<(u32, Vec<String>)>> {
+        self.fetch_flags_query(uids, "(UID FLAGS)").await
+    }
+
+    /// Fetch flags with a CONDSTORE `CHANGEDSINCE` modifier (RFC 7162 §3.1.3).
+    ///
+    /// The modifier makes the server return only messages whose modseq is
+    /// still greater than `modseq` *at FETCH time*. Without it, a flag change
+    /// racing between the MODSEQ SEARCH and this FETCH would be applied here
+    /// and then recorded as "seen" at the new highest modseq — a lost update
+    /// until the next full sync. Servers that reject the modifier fall back
+    /// to the plain fetch.
+    pub async fn fetch_flags_changed_since(
+        &mut self,
+        uids: &[u32],
+        modseq: u64,
+    ) -> Result<Vec<(u32, Vec<String>)>> {
+        if !self.condstore {
+            return self.fetch_flags_for_uids(uids).await;
+        }
+        let query = format!("(UID FLAGS) (CHANGEDSINCE {modseq})");
+        match self.fetch_flags_query(uids, &query).await {
+            Ok(flags) => Ok(flags),
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "CHANGEDSINCE fetch refused; falling back to a plain flag fetch"
+                );
+                self.fetch_flags_for_uids(uids).await
+            }
+        }
+    }
+
+    async fn fetch_flags_query(
+        &mut self,
+        uids: &[u32],
+        query: &str,
+    ) -> Result<Vec<(u32, Vec<String>)>> {
         if uids.is_empty() {
             return Ok(Vec::new());
         }
         let set = uid_set(uids);
         let mut stream = self
             .inner
-            .uid_fetch(&set, "(UID FLAGS)")
+            .uid_fetch(&set, query)
             .await
             .map_err(|e| Error::Imap(format!("UID FETCH (flags) failed: {e}")))?;
         let mut flags = Vec::new();
@@ -499,10 +612,12 @@ impl ImapSession {
             return Ok(());
         }
         let set = uid_set(uids);
+        // The target arrives decoded (Unicode); encode for the wire.
+        let wire_target = decode::mutf7_encode(target);
         if self.supports_move {
             return self
                 .inner
-                .uid_mv(&set, target)
+                .uid_mv(&set, &wire_target)
                 .await
                 .map_err(|e| Error::Imap(format!("UID MOVE to {target} failed: {e}")));
         }
@@ -520,7 +635,7 @@ impl ImapSession {
         }
 
         self.inner
-            .uid_copy(&set, target)
+            .uid_copy(&set, &wire_target)
             .await
             .map_err(|e| Error::Imap(format!("UID COPY to {target} failed: {e}")))?;
         self.delete_messages(uids).await
@@ -532,8 +647,9 @@ impl ImapSession {
             return Ok(());
         }
         let set = uid_set(uids);
+        let wire_target = decode::mutf7_encode(target);
         self.inner
-            .uid_copy(&set, target)
+            .uid_copy(&set, &wire_target)
             .await
             .map_err(|e| Error::Imap(format!("UID COPY to {target} failed: {e}")))
     }
@@ -690,11 +806,38 @@ impl ImapSession {
     }
 }
 
+/// Render UIDs as an IMAP sequence set, compressing consecutive runs into
+/// `a:b` ranges. A 10k-message bulk flag op otherwise builds a ~60KB command
+/// line that some servers reject.
 fn uid_set(uids: &[u32]) -> String {
-    uids.iter()
-        .map(u32::to_string)
-        .collect::<Vec<_>>()
-        .join(",")
+    let mut sorted: Vec<u32> = uids.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut parts: Vec<String> = Vec::new();
+    let mut iter = sorted.into_iter();
+    let Some(mut start) = iter.next() else {
+        return String::new();
+    };
+    let mut end = start;
+    for uid in iter {
+        if uid == end + 1 {
+            end = uid;
+        } else {
+            parts.push(uid_range(start, end));
+            start = uid;
+            end = uid;
+        }
+    }
+    parts.push(uid_range(start, end));
+    parts.join(",")
+}
+
+fn uid_range(start: u32, end: u32) -> String {
+    if start == end {
+        start.to_string()
+    } else {
+        format!("{start}:{end}")
+    }
 }
 
 /// Validate a single IMAP flag before it is interpolated into a `UID STORE`
@@ -790,9 +933,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn oauth2_uses_the_stored_token_when_present() {
+        assert_eq!(
+            oauth2_access_token("stored-token", "caller-secret").expect("token"),
+            "stored-token"
+        );
+    }
+
+    #[test]
+    fn oauth2_falls_back_to_the_callers_token_slot() {
+        assert_eq!(
+            oauth2_access_token("", "caller-secret").expect("token"),
+            "caller-secret"
+        );
+    }
+
+    #[test]
+    fn oauth2_with_no_token_is_an_error_not_a_plaintext_fallback() {
+        // This is the downgrade-protection regression: an OAuth2 account must
+        // never proceed to LOGIN with an empty secret.
+        let error = oauth2_access_token("", "").expect_err("no token");
+        assert!(
+            error.to_string().contains("access token not configured"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
     fn uid_set_is_a_comma_separated_list() {
-        assert_eq!(uid_set(&[1, 2, 3]), "1,2,3");
+        assert_eq!(uid_set(&[1, 2, 3]), "1:3");
         assert_eq!(uid_set(&[]), "");
+    }
+
+    #[test]
+    fn uid_set_compresses_consecutive_runs() {
+        assert_eq!(uid_set(&[5, 1, 2, 3, 9, 11, 12]), "1:3,5,9,11:12");
+        // Duplicates and unsorted input must not produce duplicate ranges.
+        assert_eq!(uid_set(&[3, 3, 1, 2]), "1:3");
+        assert_eq!(uid_set(&[42]), "42");
+        // A 10k-message bulk op stays a tiny command line.
+        let many: Vec<u32> = (1..=10_000).collect();
+        assert_eq!(uid_set(&many), "1:10000");
     }
 
     #[test]
@@ -856,5 +1037,160 @@ mod tests {
         assert!(validate_flag("bad\"flag").is_err()); // quoted-special
         assert!(validate_flag("bad\\flag").is_err()); // backslash
         assert!(validate_flag("bad]flag").is_err()); // ]
+    }
+
+    // ---------------- non-ASCII mailbox names on the wire ----------------
+    //
+    // Regression: SELECT / UID MOVE / UID COPY used to send the decoded
+    // Unicode name verbatim while CREATE/APPEND encoded it. RFC 3501
+    // servers reject raw UTF-8 mailbox names, so a folder like `Entwürfe`
+    // could be created but never opened or moved into.
+
+    /// Read one CRLF-terminated command line.
+    async fn read_command_line<S: tokio::io::AsyncRead + Unpin>(stream: &mut S) -> Option<String> {
+        use tokio::io::AsyncReadExt;
+        let mut bytes = Vec::new();
+        loop {
+            let byte = stream.read_u8().await.ok()?;
+            bytes.push(byte);
+            if byte == b'\n' {
+                return Some(String::from_utf8_lossy(&bytes).into_owned());
+            }
+        }
+    }
+
+    /// A minimal plaintext IMAP server that records every command line and
+    /// answers just enough for connect + SELECT + MOVE/COPY + LOGOUT.
+    async fn spawn_wire_recording_server(
+        lines: Arc<std::sync::Mutex<Vec<String>>>,
+    ) -> (u16, tokio::task::JoinHandle<()>) {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            stream
+                .write_all(b"* OK [CAPABILITY IMAP4rev1 MOVE UIDPLUS] ready\r\n")
+                .await
+                .expect("greeting");
+            while let Some(line) = read_command_line(&mut stream).await {
+                lines.lock().expect("lines").push(line.clone());
+                let upper = line.to_ascii_uppercase();
+                let tag = line.split_whitespace().next().unwrap_or("t").to_owned();
+                if upper.contains(" LOGIN") {
+                    stream
+                        .write_all(format!("{tag} OK LOGIN completed\r\n").as_bytes())
+                        .await
+                        .expect("login ok");
+                } else if upper.contains("CAPABILITY") {
+                    stream
+                        .write_all(b"* CAPABILITY IMAP4rev1 MOVE UIDPLUS\r\n")
+                        .await
+                        .expect("capability");
+                    stream
+                        .write_all(format!("{tag} OK CAPABILITY completed\r\n").as_bytes())
+                        .await
+                        .expect("capability ok");
+                } else if upper.contains(" SELECT") {
+                    stream
+                        .write_all(
+                            b"* FLAGS (\\Seen \\Deleted)\r\n\
+                              * 0 EXISTS\r\n\
+                              * 0 RECENT\r\n\
+                              * OK [UIDVALIDITY 1] UIDs valid\r\n\
+                              * OK [UIDNEXT 1] next UID\r\n",
+                        )
+                        .await
+                        .expect("select data");
+                    stream
+                        .write_all(format!("{tag} OK [READ-WRITE] SELECT completed\r\n").as_bytes())
+                        .await
+                        .expect("select ok");
+                } else if upper.contains(" LOGOUT") {
+                    stream.write_all(b"* BYE bye\r\n").await.expect("bye");
+                    stream
+                        .write_all(format!("{tag} OK LOGOUT completed\r\n").as_bytes())
+                        .await
+                        .expect("logout ok");
+                    return;
+                } else {
+                    // UID MOVE / UID COPY / anything else: acknowledge.
+                    stream
+                        .write_all(format!("{tag} OK completed\r\n").as_bytes())
+                        .await
+                        .expect("generic ok");
+                }
+            }
+        });
+        (port, task)
+    }
+
+    async fn connect_plaintext(port: u16) -> ImapSession {
+        let mut settings = crate::account::ServerSettings::imap("127.0.0.1", "ada");
+        settings.port = port;
+        settings.security = crate::account::Security::None;
+        let tls = crate::tls::client_config().expect("tls config");
+        ImapSession::connect(&settings, "secret", tls)
+            .await
+            .expect("connect")
+    }
+
+    #[tokio::test]
+    async fn select_encodes_non_ascii_mailbox_names() {
+        let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (port, server) = spawn_wire_recording_server(Arc::clone(&lines)).await;
+        let mut session = connect_plaintext(port).await;
+        session.select("Entwürfe").await.expect("select");
+        drop(session);
+        server.abort();
+        let lines = lines.lock().expect("lines");
+        let select = lines
+            .iter()
+            .find(|line| line.to_ascii_uppercase().contains(" SELECT"))
+            .expect("a SELECT command was sent");
+        assert!(
+            select.contains("Entw&APw-rfe"),
+            "SELECT must carry the modified-UTF-7 name: {select}"
+        );
+        assert!(
+            !select.contains('ü'),
+            "SELECT must not carry raw UTF-8: {select}"
+        );
+    }
+
+    #[tokio::test]
+    async fn move_and_copy_encode_non_ascii_target_names() {
+        let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (port, server) = spawn_wire_recording_server(Arc::clone(&lines)).await;
+        let mut session = connect_plaintext(port).await;
+        session.select("INBOX").await.expect("select");
+        session.move_messages(&[1], "Entwürfe").await.expect("move");
+        session.copy_messages(&[2], "Envoyés").await.expect("copy");
+        drop(session);
+        server.abort();
+        let lines = lines.lock().expect("lines");
+        let move_cmd = lines
+            .iter()
+            .find(|line| line.to_ascii_uppercase().contains("UID MOVE"))
+            .expect("a UID MOVE command was sent");
+        assert!(
+            move_cmd.contains("Entw&APw-rfe"),
+            "UID MOVE must carry the modified-UTF-7 target: {move_cmd}"
+        );
+        let copy_cmd = lines
+            .iter()
+            .find(|line| line.to_ascii_uppercase().contains("UID COPY"))
+            .expect("a UID COPY command was sent");
+        assert!(
+            copy_cmd.contains("Envoy&AOk-s"),
+            "UID COPY must carry the modified-UTF-7 target: {copy_cmd}"
+        );
+        assert!(
+            lines
+                .iter()
+                .all(|line| !line.contains('ü') && !line.contains('é')),
+            "no command may carry raw UTF-8 mailbox names: {lines:?}"
+        );
     }
 }
