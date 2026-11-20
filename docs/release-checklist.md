@@ -255,16 +255,20 @@ renamed files — never silently deleted.
 - [ ] Sync → Send → Fetch body round-trip
 
 ### STARTTLS (Port 143/587)
-- [ ] IMAP STARTTLS upgrade on 143
-- [ ] SMTP STARTTLS upgrade on 587
-- [ ] Certificate verification
-- [ ] Sync → Send → Fetch body round-trip
+- [x] IMAP STARTTLS upgrade — `tests/imap_it_starttls.rs`, in-process server,
+      required CI check (no Docker, not ignored)
+- [x] SMTP STARTTLS upgrade — same suite; the server rejects authentication
+      before the upgrade, so a pass proves the upgrade happened
+- [x] Certificate verification against the committed test CA via `SSL_CERT_FILE`
+- [ ] Sync → Send → Fetch body round-trip over STARTTLS — not covered by the
+      focused suite; covered by the plaintext and implicit-TLS suites instead
 
-### OAuth2 (Live Providers - Manual, BYO client ID)
-- [ ] Google (requires a client ID from a registered application)
-- [ ] Microsoft 365/Outlook (requires registered client ID)
-- [ ] Yahoo (requires registered client ID)
-- [ ] Fastmail (requires registered client ID)
+### OAuth2 (Live Providers - Manual)
+- [ ] Google — needs the build-supplied client ID and, for production, OAuth
+      verification of the restricted mail scope
+- [ ] Microsoft 365/Outlook — needs the build-supplied client ID
+- [ ] Yahoo — bring-your-own client ID
+- [ ] Fastmail — bring-your-own client ID
 
 ---
 
@@ -304,7 +308,12 @@ Windows CI runner or a manual desktop session and must be ticked there instead.
 - [x] `cargo run -p xtask -- check-versions` → `versions agree: 0.1.0`
 - [x] `cargo test -p xtask --bin xtask` (7 unit tests passed)
 - [x] `appstreamcli validate --no-net packaging/flatpak/dev.mailin.Mailin.metainfo.xml`
-- [ ] WinUI build / manual QA — not runnable on Linux; see F2
+- [x] `cargo test -p mailin-core --test imap_it_starttls` → 2 passed, not ignored
+- [x] `cargo deny check` → advisories/bans/licenses/sources ok
+- [x] `cargo xtask check-experimental` → green
+- [x] `cargo xtask bench-list` → 10k: 0.3 ms page / 15 ms FTS; 50k: 2.4 ms / 75 ms
+- [x] `cargo check -p mailin-winui --target x86_64-pc-windows-gnu` → green
+- [ ] WinUI runtime QA on Windows hardware — not runnable on Linux; see F2
 - [ ] Screenshot review in Light / Dark / high contrast — manual
 - [ ] Install matrix and failure drills — manual
 

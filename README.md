@@ -8,9 +8,18 @@ A native desktop email client with one shared Rust core and two native front-end
 Mailin speaks IMAP and SMTP, keeps a local SQLite cache for offline reading, and
 never stores passwords outside the OS keyring.
 
-> **Status:** 0.1.0 release candidate. Linux is the most exercised front-end;
-> the Windows client builds in CI but still needs a manual pass on real
-> hardware (see the known limitations below).
+> **Status:** 0.1.0 release candidate — **not a finished release.** The core
+> and Linux client are exercised by automated tests; the Windows client is
+> cross-compiled in CI but has not been run on real hardware by the maintainers.
+> OAuth2 needs build-supplied client IDs, and the message list does not recycle
+> row widgets. See [RELEASE_BLOCKERS.md](RELEASE_BLOCKERS.md) for the remaining
+> checks — do not cut a release tag until they are ticked.
+>
+> **Verified automatically:** core/store/protocol/HTML tests, STARTTLS upgrade
+> for IMAP and SMTP against an in-process server, experimental-feature build,
+> WinUI Windows-target cross-compile, 10k/50k store benchmark.
+> **Needs a device:** Windows runtime rendering (WebView2, dialogs, scaling),
+> Flatpak install on a clean GNOME session, and live Gmail/Microsoft sign-in.
 
 ## What works
 
@@ -31,18 +40,27 @@ never stores passwords outside the OS keyring.
 ## Known limitations
 
 - On Windows, bulk selection uses checkboxes instead of GTK's multi-select
-  list, and the message list is not incrementally virtualized yet.
+  list; row widgets are not recycled, though pages load automatically on
+  scroll.
 - The Windows MSIX and installer are unsigned: SmartScreen warns on first run.
   Verify the published `SHA256SUMS` and build attestations.
-- Rules, CalDAV/calendar, snooze, virtual folders, a plugin marketplace,
-  background-on-close and macOS are not in 0.1.0.
-- STARTTLS is covered by unit tests and manual testing, not the GreenMail
-  integration suite. Very large folders (well beyond 5k messages) may feel
-  slow because the list is not incrementally virtualized.
-- OAuth2 sign-in needs a client ID from an application you registered with the
-  provider (or an administrator-supplied `MAILIN_*_CLIENT_ID` environment
-  variable). Mailin does not ship a shared one; the wizard explains this and
-  disables browser sign-in until a client ID is present.
+- **Core APIs present, no UI:** rules, CalDAV/calendar sync and Lua plugins
+  exist in `mailin-core` but are behind the `experimental` feature and have no
+  shipped preferences UI. Snooze and virtual-folder data types exist but are
+  not exposed as user features. A plugin marketplace, background-on-close and
+  macOS are not implemented. Do not treat any of these as working features.
+- The message list fetches one bounded page at a time and loads the next page
+  automatically as you scroll; it does not yet recycle row widgets, so folders
+  with tens of thousands of messages still create more widgets than a fully
+  virtualized list. The data layer is not the bottleneck: `cargo xtask
+  bench-list` measures a 100-row page at ~0.3 ms (10k) and ~2.5 ms for a deep
+  page (50k), with FTS search at ~15 ms / ~75 ms respectively.
+- OAuth2 sign-in uses a shared client ID **when the build supplies one** (set
+  `MAILIN_GOOGLE_CLIENT_ID` / `MAILIN_MICROSOFT_CLIENT_ID` at build time). The
+  source tree contains no hard-coded IDs. Builds without one fall back to a
+  bring-your-own client ID: enter it in the wizard or set the corresponding
+  environment variable. Yahoo, Fastmail and custom providers always use that
+  fallback. A runtime `MAILIN_*_CLIENT_ID` overrides the bundled ID.
 
 ## Install
 
@@ -86,6 +104,27 @@ The binary is called `mailin`. The first start shows a welcome page; add an
 account with the wizard and folders, message headers and bodies are fetched in
 the background. The core alone needs only a Rust toolchain (SQLite is compiled
 in through `rusqlite`'s `bundled` feature).
+
+### Optional build features
+
+- **Bundled OAuth client IDs.** Set `MAILIN_GOOGLE_CLIENT_ID` and/or
+  `MAILIN_MICROSOFT_CLIENT_ID` in the build environment to enable zero-setup
+  browser sign-in for those providers. These are public identifiers; PKCE and a
+  loopback redirect keep the flow safe. Without them the wizard asks for a
+  client ID instead. A runtime environment variable of the same name wins.
+- **Experimental modules.** Rules, CalDAV sync and Lua plugins live in the tree
+  but have no shipped UI. They are behind the `experimental` Cargo feature and
+  are disabled in normal builds, so their dependencies are not linked. To
+  compile and check them:
+
+  ```sh
+  cargo xtask check-experimental                 # CI gate
+  cargo build --workspace --features experimental
+  ```
+
+  Their preference pages are hidden unless the front-end is built with the
+  same feature. See `RELEASE_BLOCKERS.md` before treating any of this as a
+  shipped feature.
 
 ### Flatpak
 
@@ -165,6 +204,8 @@ All artifacts include SHA-256 checksums in `SHA256SUMS`.
 
 ```sh
 cargo xtask check                 # fmt + clippy + unit/integration tests
+cargo xtask check-experimental    # compile rules/CalDAV/plugins behind the flag
+cargo xtask bench-list            # store paging/search at 10k and 50k messages
 cargo test -p mailin-core         # just the core
 cargo test -p mailin-gtk          # GTK helper logic, no display needed
 ```
@@ -189,10 +230,16 @@ SSL_CERT_FILE=target/it-certs/ca.crt cargo test -p mailin-core --test imap_it_tl
 cargo xtask it-down-tls
 ```
 
-GreenMail does not support STARTTLS at all
-([greenmail#135](https://github.com/greenmail-mail-test/greenmail/issues/135)),
-so the STARTTLS integration tests cannot pass against it; they are kept for a
-future STARTTLS-capable test server and their CI job is non-blocking.
+The STARTTLS suite does **not** need Docker or GreenMail, which cannot speak
+STARTTLS ([greenmail#135](https://github.com/greenmail-mail-test/greenmail/issues/135)).
+It runs a self-contained in-process IMAP/SMTP server that rejects authentication
+until the client has upgraded to TLS with the test CA in
+`crates/mailin-core/tests/fixtures/`, so a passing test proves the upgrade
+happened. It runs by default and is a required CI check:
+
+```sh
+cargo test -p mailin-core --test imap_it_starttls
+```
 
 ## Where things live
 

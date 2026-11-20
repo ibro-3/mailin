@@ -2553,7 +2553,6 @@ dependencies = [
  "windows",
  "windows-collections 0.100.0",
  "windows-core 0.100.0",
- "windows-future 0.100.0",
  "windows-sys 0.61.2",
  "windows-time",
 ]

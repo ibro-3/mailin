@@ -71,9 +71,14 @@ ship a fix before publishing details.
 ### Supply chain
 
 - Dependencies are pinned by `Cargo.lock`, checked by `cargo deny`, and
-  covered by the advisories policy in `deny.toml`.
+  covered by the advisories policy in `deny.toml`. `cargo deny check` must be
+  green; new advisories are fixed by upgrading or removing the dependency, not
+  by adding ignores (as done for lettre 0.11.24 and the removal of the
+  unmaintained chrono/chrono-tz crates).
 - Two RustCrypto advisories are currently documented and accepted in
-  `deny.toml`; new advisories fail the check.
+  `deny.toml`; new advisories fail the check. Both exceptions are owned by the
+  maintainers, tracked in `RELEASE_BLOCKERS.md`, and must be reviewed by
+  2027-02-01 (or the 0.2.0 release, whichever is sooner).
 - Release artifacts carry `SHA256SUMS` and keyless build-provenance
   attestations produced by the release workflow.
 
@@ -85,8 +90,10 @@ ship a fix before publishing details.
 - **MSIX capability.** The MSIX package uses the `runFullTrust` capability
   because the WinUI 3 client needs broad filesystem and process access; this is
   expected for a desktop mail client but should be validated by reviewers.
-- **GreenMail STARTTLS.** The integration server used in CI does not support
-  STARTTLS; that code path is covered by unit tests and manual testing.
+- **STARTTLS test coverage.** GreenMail cannot speak STARTTLS, so the STARTTLS
+  suite uses a self-contained in-process server with a test-only CA. It refuses
+  authentication before the TLS upgrade, so a passing run proves the upgrade
+  happened. It is a required CI check.
 
 ## Out of scope
 
