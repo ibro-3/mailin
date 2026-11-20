@@ -315,20 +315,48 @@ fn generate_dialog(
             let _ = ui::set_visible(&error, true);
             return;
         }
-        match app.mailin.generate_pgp_key(&account, user_id.trim()) {
-            Ok(key) => {
-                let _ = error.SetText(&format!("Generated key {}", key.fingerprint));
-                let _ = ui::set_visible(&error, true);
-                let _ = populate(&list, &app, account, &window, &error, &events_for_populate);
-            }
-            Err(failure) => {
-                let _ = error.SetText(&format!("Could not generate a key: {failure}"));
-                let _ = ui::set_visible(&error, true);
-            }
-        }
-        if let Some(dialog) = sender.as_ref() {
-            let _ = dialog.Hide();
-        }
+        // RSA key generation for a three-subkey cert takes seconds: run it on
+        // a worker (the GTK client does the same) so the dialog stays live.
+        let dialog = sender.clone();
+        let _ = error.SetText("Generating key pair… this can take a few seconds.");
+        let _ = ui::set_visible(&error, true);
+        let app_for_worker = Arc::clone(&app);
+        let account_for_worker = account;
+        let user_id_for_worker = user_id.trim().to_owned();
+        let app = Arc::clone(&app);
+        let list = list.clone();
+        let window = window.clone();
+        let error = error.clone();
+        let events_for_populate = events_for_populate.clone();
+        crate::background::spawn_result(
+            move || {
+                app_for_worker
+                    .mailin
+                    .generate_pgp_key(&account_for_worker, &user_id_for_worker)
+            },
+            move |result| {
+                match result {
+                    Ok(Ok(key)) => {
+                        let _ = error.SetText(&format!("Generated key {}", key.fingerprint));
+                        let _ = ui::set_visible(&error, true);
+                        let _ =
+                            populate(&list, &app, account, &window, &error, &events_for_populate);
+                    }
+                    Ok(Err(failure)) => {
+                        let _ = error.SetText(&format!("Could not generate a key: {failure}"));
+                        let _ = ui::set_visible(&error, true);
+                    }
+                    Err(failed) => {
+                        let _ =
+                            error.SetText(&format!("Could not generate a key: {}", failed.message));
+                        let _ = ui::set_visible(&error, true);
+                    }
+                }
+                if let Some(dialog) = dialog.as_ref() {
+                    let _ = dialog.Hide();
+                }
+            },
+        );
     })?);
 
     let _ = dialog.ShowAsync()?;

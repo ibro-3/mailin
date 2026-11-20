@@ -5,7 +5,7 @@
 //! channel on the UI thread and refreshes the panes that changed. Widgets are
 //! composed from Rust; there is no XAML compiler in a plain Cargo build.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -38,14 +38,15 @@ use crate::move_dialog;
 use crate::platform;
 use crate::ui;
 
-const SEARCH_LIMIT: u32 = 200;
-const MAX_PAGE: u32 = 1_000;
-const EVENT_POLL_MILLIS: i64 = 200;
+const SEARCH_LIMIT: u32 = mailin_core::ui_constants::SEARCH_LIMIT;
+const MAX_PAGE: u32 = mailin_core::ui_constants::MAX_PAGE;
+const EVENT_POLL_MILLIS: i64 = mailin_core::ui_constants::EVENT_POLL_MILLIS as i64;
 
-/// Responsive breakpoints (in effective pixels). The window follows the user's
+/// Responsive breakpoints (in effective pixels), shared with the GTK
+/// front-end via `mailin_core::ui_constants`. The window follows the user's
 /// size and snap layout; the layout adapts below these thresholds.
-const BREAKPOINT_MOBILE: f64 = 720.0;
-const BREAKPOINT_TABLET: f64 = 1024.0;
+const BREAKPOINT_MOBILE: f64 = mailin_core::ui_constants::BREAKPOINT_MOBILE;
+const BREAKPOINT_TABLET: f64 = mailin_core::ui_constants::BREAKPOINT_TABLET;
 const MIN_SIDEBAR_WIDTH: f64 = 200.0;
 const MIN_LIST_WIDTH: f64 = 300.0;
 
@@ -88,6 +89,9 @@ struct State {
     accounts: Vec<Account>,
     folders: Vec<Folder>,
     messages: Vec<MessageHeader>,
+    /// Whether the current list has a further page to fetch. Mirrors the
+    /// Load more button's visibility for the automatic scroll paging.
+    has_more: bool,
     /// Rows ticked for bulk actions. Always a subset of `messages`, so the
     /// count shown in the bulk bar matches what is on screen.
     selected: BTreeSet<MessageId>,
@@ -250,6 +254,10 @@ pub struct MainWindow {
     folder_events: ui::Revokers,
     message_events: ui::Revokers,
     attachment_events: ui::Revokers,
+    /// Toast activation subscriptions. They must outlive the shown
+    /// notifications (the user can click a toast long after it appeared), so
+    /// they live for the window's lifetime instead of being replaced.
+    toast_events: ui::Revokers,
     /// The modal dialogs that are open. The wrapper owns the only strong
     /// reference the front-end holds on the XAML object, so it has to
     /// outlive the call that opened the dialog.
@@ -270,10 +278,6 @@ pub struct MainWindow {
     /// The row checkboxes, parallel to `State::messages`, used to tick or
     /// untick the whole list at once (Ctrl+A, Escape, bulk actions).
     checkboxes: std::cell::RefCell<Vec<CheckBox>>,
-    /// M3b-1 prep: checkbox lookup by message ID for future incremental reconcile.
-    /// Kept in sync with `checkboxes`/`State::messages` on full rebuilds.
-    /// Runtime incremental apply/scroll/focus preservation: Windows CI.
-    checkboxes_by_id: std::cell::RefCell<HashMap<MessageId, CheckBox>>,
     /// Row content buttons for the currently rendered list, keyed by id.
     /// Used to repaint the keyboard focus cursor and reveal the row's
     /// quick-actions on focus.
@@ -282,6 +286,20 @@ pub struct MainWindow {
     actions_by_id: std::cell::RefCell<HashMap<MessageId, StackPanel>>,
     /// Whether the find bar of the reader is open.
     find_open: std::cell::Cell<bool>,
+    /// Reader WebView2 readiness: documents are only navigated once the
+    /// CoreWebView2 environment exists; until then the latest document is
+    /// parked and navigated by the initialization callback.
+    reader_ready: std::cell::Cell<bool>,
+    reader_failed: std::cell::Cell<bool>,
+    pending_reader_document: std::cell::RefCell<Option<String>>,
+    /// Bumped on every `render_body`; guards stale reader-worker results.
+    reader_generation: std::cell::Cell<u64>,
+    /// Message-list fetch coalescing: a sync storm must not start a thread
+    /// per event. While a fetch is inflight, further refreshes only set the
+    /// pending flag; one more refresh runs when the current fetch ends.
+    messages_inflight: std::cell::Cell<bool>,
+    messages_pending: std::cell::Cell<bool>,
+    messages_generation: std::cell::Cell<u64>,
     /// Multi-select mode. Row checkboxes are only shown while this is on, so
     /// the default list does not double the tab stops on every message.
     selection_mode: std::cell::Cell<bool>,
@@ -572,7 +590,7 @@ impl MainWindow {
         };
         if timer
             .SetInterval(windows_time::TimeSpan {
-                duration: 5 * 10_000_000,
+                duration: mailin_core::ui_constants::UNDO_WINDOW_SECS as i64 * 10_000_000,
             })
             .is_err()
         {
@@ -582,14 +600,19 @@ impl MainWindow {
         let banner = self.widgets.undo_banner.clone();
         let slot = self.undo_timer.clone();
         let followup = Rc::clone(&self.undo_followup);
-        let _ = timer.Tick(move |_, _| {
+        // EventRevoker unsubscribes on drop: keep the Tick subscription alive
+        // for as long as the timer lives, or the banner never auto-hides and
+        // the pending undo set accumulates forever.
+        if let Ok(revoker) = timer.Tick(move |_, _| {
             let _ = ui::set_visible(&banner, false);
             *slot.borrow_mut() = None;
             // Close the merge window: the pending pairs go with the banner.
             let mut followup = followup.borrow_mut();
             followup.pairs.clear();
             followup.batches = 0;
-        });
+        }) {
+            self.events.keep(revoker);
+        }
         let _ = timer.Start();
         // Dropping the previous timer (if any) cancels its pending hide.
         *self.undo_timer.borrow_mut() = Some(timer);
@@ -638,14 +661,30 @@ impl MainWindow {
         let _ = ui::set_visible(&self.widgets.undo_banner, false);
     }
 
-    /// True when the selected folder is Trash (deletes there are permanent).
-    fn current_folder_is_trash(&self) -> bool {
-        // Copy the folder id out of the state first: the store read must not
-        // run while the state is locked.
-        let folder_id = self.state().selection.folder;
-        folder_id
-            .and_then(|id| self.app.mailin.folder(id).ok().flatten())
-            .is_some_and(|folder| folder.role == FolderRole::Trash)
+    /// True when deleting `ids` would permanently destroy at least one
+    /// message, because its *source* folder is Trash. The selected view is
+    /// not authoritative: in the unified inbox or search results a selection
+    /// spans folders, and the engine permanently deletes Trash-sourced
+    /// messages even when the current view is not Trash.
+    fn delete_is_permanent(&self, ids: &[MessageId]) -> bool {
+        // Copy the source folders out of the state first: the store reads
+        // must not run while the state is locked.
+        let source_folders: Vec<FolderId> = {
+            let state = self.state();
+            ids.iter()
+                .filter_map(|id| {
+                    state
+                        .messages
+                        .iter()
+                        .find(|message| message.id == *id)
+                        .map(|message| message.folder_id)
+                })
+                .collect()
+        };
+        let mailin = &self.app.mailin;
+        mailin_core::delete_needs_permanent_confirm(&source_folders, |id| {
+            mailin.folder(id).ok().flatten().map(|folder| folder.role)
+        })
     }
 
     fn show_error(&self, message: &str) {
@@ -834,7 +873,9 @@ impl MainWindow {
         // calls, window activation — is enqueued onto the UI thread first.
         let this = Rc::clone(self);
         let queue = DispatcherQueue::GetForCurrentThread().ok();
-        let _activated_token = toast.Activated(move |_sender, args| {
+        // EventRevoker unsubscribes on drop: the subscription must outlive
+        // the shown notification, or every toast button is inert.
+        let activated_revoker = toast.Activated(move |_sender, args| {
             fn parse_action(prefix: &str, argument: &str) -> Option<(AccountId, Vec<MessageId>)> {
                 let rest = argument.strip_prefix(prefix)?;
                 let mut parts = rest.splitn(2, ':');
@@ -889,3861 +930,451 @@ impl MainWindow {
                 None => dispatch(),
             }
         });
+        match activated_revoker {
+            Ok(revoker) => self.toast_events.keep(revoker),
+            Err(error) => {
+                tracing::warn!(%error, "could not subscribe to toast activation");
+            }
+        }
 
         if let Err(error) = notifier.Show(&toast) {
             tracing::warn!(%error, "failed to show the toast notification");
         }
     }
-
-    // ------------------------------------------------------------- accounts
-
-    /// Whether the account picker also offers a Unified Inbox entry. With a
-    /// single account the entry would be a redundant mode (C7).
-    fn unified_inbox_visible(&self) -> bool {
-        self.state().accounts.len() >= 2
-    }
-
-    /// Combo-box index of an account, accounting for the optional unified row.
-    fn account_combo_index(&self, account_index: usize) -> usize {
-        account_index + usize::from(self.unified_inbox_visible())
-    }
-
-    fn enter_unified_inbox(self: &Rc<Self>) {
-        if !self.unified_inbox_visible() {
-            return;
-        }
-        let previous = {
-            let mut state = self.state();
-            let previous = state.selection.account.zip(state.selection.folder);
-            state.selection.unified = true;
-            state.selection.folder = None;
-            state.selection.message = None;
-            state.selection.search = false;
-            state.selection.query.clear();
-            state.selection.search_all = false;
-            if state.selection.limit == 0 {
-                state.selection.limit = self.page_size();
-            }
-            previous
-        };
-        self.programmatic.store(true, Ordering::Relaxed);
-        ui::select_index(&self.widgets.account_combo, 0);
-        self.programmatic.store(false, Ordering::Relaxed);
-        if let Some((account, folder)) = previous {
-            // Remember where the user left off in the account they exited.
-            self.persist_ui(|config| {
-                config.ui.last_folders.insert(account, folder);
-            });
-        }
-        self.update_title();
-        self.update_account_menu_enabled();
-        self.update_sync_status_chip();
-        self.show_reader_empty();
-        self.refresh_folders();
-    }
-
-    fn refresh_accounts(self: &Rc<Self>) {
-        let accounts = match self.app.mailin.list_accounts() {
-            Ok(accounts) => accounts,
-            Err(error) => {
-                self.show_error(&error.to_string());
-                return;
-            }
-        };
-        let (current, was_unified) = {
-            let state = self.state();
-            (state.selection.account, state.selection.unified)
-        };
-        let keep = current.filter(|id| accounts.iter().any(|account| account.id == *id));
-        let show_unified = accounts.len() >= 2;
-        let still_unified = was_unified && show_unified;
-
-        self.programmatic.store(true, Ordering::Relaxed);
-        self.fill_account_combo(
-            &self.widgets.account_combo,
-            &accounts,
-            show_unified,
-            still_unified,
-            keep,
-        );
-        self.fill_account_combo(
-            &self.widgets.sidebar_account_combo,
-            &accounts,
-            show_unified,
-            still_unified,
-            keep,
-        );
-        self.programmatic.store(false, Ordering::Relaxed);
-
-        self.state().accounts = accounts;
-        self.update_sync_status_chip();
-        self.update_account_controls();
-        let empty = self.state().accounts.is_empty();
-        if empty {
-            {
-                let mut state = self.state();
-                state.selection = Selection::default();
-                state.folders.clear();
-                state.messages.clear();
-            }
-            let _ = self.widgets.title.SetText("Mailin");
-            let _ = ui::set_visible(&self.widgets.welcome, true);
-            let _ = ui::set_visible(&self.widgets.mail, false);
-            let _ = self.widgets.list_title.SetText("No messages");
-            self.clear_messages();
-            return;
-        }
-
-        let _ = ui::set_visible(&self.widgets.welcome, false);
-        let _ = ui::set_visible(&self.widgets.mail, true);
-        if still_unified {
-            self.update_title();
-            self.update_account_menu_enabled();
-            self.refresh_folders();
-            return;
-        }
-        match keep {
-            Some(_) => {
-                self.update_title();
-                self.refresh_folders();
-            }
-            None => {
-                let Some(first) = self.state().accounts.first().map(|account| account.id) else {
-                    return;
-                };
-                self.select_account(first);
-            }
-        }
-    }
-
-    fn select_account(self: &Rc<Self>, id: AccountId) {
-        // C4: each account remembers its own last folder. A stale id is
-        // resolved by `refresh_folders` (it falls back to Inbox).
-        let last_folder = self.app.config().ui.last_folders.get(&id).copied();
-        let previous = {
-            let mut state = self.state();
-            let previous = (state.selection.account != Some(id))
-                .then(|| (state.selection.account, state.selection.folder));
-            if state.selection.account != Some(id) {
-                state.selection.folder = last_folder;
-                state.selection.message = None;
-                state.selection.search = false;
-                state.selection.query.clear();
-                state.selection.search_all = false;
-            }
-            state.selection.account = Some(id);
-            state.selection.unified = false;
-            if state.selection.limit == 0 {
-                state.selection.limit = self.page_size();
-            }
-            previous
-        };
-        if let Some((Some(account), Some(folder))) = previous {
-            self.persist_ui(|config| {
-                config.ui.last_folders.insert(account, folder);
-            });
-        }
-        self.refresh_search_history(id);
-        self.programmatic.store(true, Ordering::Relaxed);
-        // Look the index up in a scoped block: the guard must not be held
-        // while the combo box is updated, which can re-enter Rust code that
-        // locks the state again.
-        let index = {
-            let state = self.state();
-            state.accounts.iter().position(|account| account.id == id)
-        };
-        if let Some(index) = index {
-            ui::select_index(&self.widgets.account_combo, self.account_combo_index(index));
-        }
-        self.programmatic.store(false, Ordering::Relaxed);
-        self.update_title();
-        self.update_account_menu_enabled();
-        self.update_sync_status_chip();
-        self.show_reader_empty();
-        self.refresh_folders();
-    }
-
-    fn update_title(&self) {
-        let state = self.state();
-        if state.selection.unified {
-            let _ = self.widgets.title.SetText("Mailin — All Accounts");
-            return;
-        }
-        let account = state.selection.account;
-        let subtitle = account
-            .and_then(|id| {
-                state
-                    .accounts
-                    .iter()
-                    .find(|account| account.id == id)
-                    .map(|account| account.email.clone())
-            })
-            .unwrap_or_else(|| "No account".to_owned());
-        let _ = self.widgets.title.SetText(&format!("Mailin — {subtitle}"));
-    }
-
-    /// One status chip for the whole window, with an accessible summary that
-    /// names the affected accounts, the last successful sync and any error.
-    fn update_sync_status_chip(&self) {
-        use mailin_core::model::SyncStatus;
-
-        let (accounts, selected, unified) = {
-            let state = self.state();
-            (
-                state.accounts.clone(),
-                state.selection.account,
-                state.selection.unified,
-            )
-        };
-        let errors = self.account_errors.borrow();
-        let started = self.sync_started.borrow();
-        let now = format::now_unix();
-        let mut problems = Vec::new();
-        let mut syncing = Vec::new();
-        let mut details = Vec::new();
-        let mut longest_sync = 0i64;
-        for account in &accounts {
-            let status = self.app.engine.sync_status(&account.id);
-            let elapsed = started
-                .get(&account.id)
-                .map(|start| now.saturating_sub(*start))
-                .unwrap_or_default();
-            longest_sync = longest_sync.max(elapsed);
-            let last = self
-                .app
-                .engine
-                .last_sync_at(&account.id)
-                .map(|at| format!(", last synced {}", format::list_time(now, at)))
-                .unwrap_or_default();
-            let error = errors.get(&account.id);
-            match status {
-                SyncStatus::Error => problems.push(format!("{}: error", account.email)),
-                SyncStatus::Offline => problems.push(format!("{}: offline", account.email)),
-                SyncStatus::Syncing => syncing.push(account.email.clone()),
-                _ => {}
-            }
-            let state_text = match status {
-                SyncStatus::Idle => "idle",
-                SyncStatus::Syncing => "syncing",
-                SyncStatus::Connected => "connected",
-                SyncStatus::Offline => "offline",
-                SyncStatus::Error => "error",
-            };
-            let error_text = error.map(|text| format!(" — {text}")).unwrap_or_default();
-            let elapsed_text = if status == SyncStatus::Syncing {
-                let slow = elapsed >= 30;
-                format!(
-                    ", syncing for {elapsed} s{}",
-                    if slow {
-                        " (taking longer than usual)"
-                    } else {
-                        ""
-                    }
-                )
-            } else {
-                String::new()
-            };
-            details.push(format!(
-                "{} — {state_text}{last}{elapsed_text}{error_text}",
-                account.email
-            ));
-        }
-        drop(started);
-        drop(errors);
-
-        let has_error = problems.iter().any(|text| text.ends_with("error"));
-        let (text, detail_summary) = if !problems.is_empty() {
-            let short = if has_error { "Error" } else { "Offline" };
-            (
-                short.to_owned(),
-                format!(
-                    "Sync problem: {}. {}",
-                    problems.join(", "),
-                    details.join("; ")
-                ),
-            )
-        } else if !syncing.is_empty() {
-            let short = if accounts.len() > 1 {
-                format!("Syncing {}/{}", syncing.len(), accounts.len())
-            } else {
-                "Syncing…".to_owned()
-            };
-            (
-                short,
-                format!("Syncing {}. {}", syncing.join(", "), details.join("; ")),
-            )
-        } else {
-            let status = selected
-                .map(|id| self.app.engine.sync_status(&id))
-                .unwrap_or(SyncStatus::Idle);
-            let short = match status {
-                SyncStatus::Idle => "Idle",
-                SyncStatus::Syncing => "Syncing…",
-                SyncStatus::Connected => "Connected",
-                SyncStatus::Offline => "Offline",
-                SyncStatus::Error => "Error",
-            };
-            let scope = if unified {
-                "All accounts"
-            } else {
-                "Sync status"
-            };
-            (
-                short.to_owned(),
-                format!("{scope}: {short}. {}", details.join("; ")),
-            )
-        };
-
-        let brush = if has_error {
-            design_tokens::tokens().error_brush().ok()
-        } else if !problems.is_empty() {
-            design_tokens::tokens().warning_brush().ok()
-        } else if !syncing.is_empty() {
-            design_tokens::tokens().accent_brush().ok()
-        } else {
-            design_tokens::tokens().text_muted_brush().ok()
-        };
-        let _ = self.widgets.sync_status.SetText(&text);
-        if let Some(brush) = brush {
-            let _ = self.widgets.sync_status.SetForeground(&brush);
-        }
-        let _ = AutomationProperties::SetHelpText(&self.widgets.sync_status, &detail_summary);
-
-        // Keep the cached list visible during a refresh; show a small,
-        // time-stamped cue instead of replacing the content with a spinner.
-        let updating = !syncing.is_empty();
-        let cue = if longest_sync >= 10 {
-            format!("Updating… {} s", longest_sync)
-        } else {
-            "Updating…".to_owned()
-        };
-        let _ = self.widgets.list_updating.SetText(&cue);
-        let _ = ui::set_visible(&self.widgets.list_updating, updating);
-    }
-
-    /// Keep the mail-only toolbar controls out of the welcome screen. There
-    /// is nothing to search, compose, refresh, switch or report on yet.
-    fn update_account_controls(&self) {
-        let has_accounts = !self.state().accounts.is_empty();
-        self.has_accounts.set(has_accounts);
-        let show_header_switcher = has_accounts && !self.compact_toolbar.get();
-        let _ = ui::set_visible(&self.widgets.account_combo, show_header_switcher);
-        let _ = ui::set_visible(&self.widgets.sidebar_account_combo, has_accounts);
-        let _ = ui::set_visible(&self.widgets.edit_account, has_accounts);
-        let _ = ui::set_visible(&self.widgets.compose, has_accounts);
-        let _ = ui::set_visible(&self.widgets.sync, has_accounts);
-        let _ = ui::set_visible(&self.widgets.sync_status, show_header_switcher);
-        let _ = ui::set_visible(&self.widgets.search, has_accounts);
-        let _ = ui::set_visible(&self.widgets.search_button, has_accounts);
-        // The search box shrinks in compact mode so the toolbar fits at
-        // 640 px and at 200% text scaling.
-        if let Ok(element) = self.widgets.search.cast::<FrameworkElement>() {
-            let _ = element.SetWidth(if self.compact_toolbar.get() {
-                120.0
-            } else {
-                220.0
-            });
-        }
-    }
-
-    /// Fill either account switcher with the same items and selection.
-    fn fill_account_combo(
-        &self,
-        combo: &ComboBox,
-        accounts: &[Account],
-        show_unified: bool,
-        still_unified: bool,
-        keep: Option<AccountId>,
-    ) {
-        let _ = ui::clear_items(combo);
-        if show_unified {
-            let _ = ui::add_combo_item(combo, "All Accounts (Unified Inbox)");
-        }
-        for account in accounts {
-            let _ = ui::add_combo_item(
-                combo,
-                &format!("{} <{}>", account.display_name, account.email),
-            );
-        }
-        if still_unified {
-            ui::select_index(combo, 0);
-        } else if let Some(index) =
-            keep.and_then(|id| accounts.iter().position(|account| account.id == id))
-        {
-            ui::select_index(combo, index + usize::from(show_unified));
-        }
-    }
-
-    /// Shared handler for the header and folder-pane account switchers.
-    fn account_combo_selected(self: &Rc<Self>, index: usize) {
-        if self.programmatic.load(Ordering::Relaxed) {
-            return;
-        }
-        if index == 0 && self.unified_inbox_visible() {
-            self.enter_unified_inbox();
-            return;
-        }
-        let account_index = index - usize::from(self.unified_inbox_visible());
-        if let Some(account) = self.state().accounts.get(account_index) {
-            self.select_account(account.id);
-        }
-    }
-
-    /// Editing an account needs a single selected account: the unified inbox
-    /// and the welcome screen have none.
-    fn update_account_menu_enabled(&self) {
-        let enabled = self.state().selection.account.is_some();
-        let _ = ui::set_enabled(&self.widgets.edit_account, enabled);
-    }
-
-    // -------------------------------------------------------------- folders
-
-    fn refresh_folders(self: &Rc<Self>) {
-        if self.state().selection.unified {
-            let unread = self.app.mailin.unread_total_all().unwrap_or(0);
-            let mut folders = vec![Folder {
-                id: FolderId::UNIFIED_INBOX,
-                account_id: mailin_core::AccountId::default(),
-                name: "Unified Inbox".to_owned(),
-                delimiter: "/".to_owned(),
-                role: FolderRole::Other,
-                uid_validity: None,
-                uid_next: None,
-                highest_modseq: None,
-                last_synced_at: None,
-                subscribed: true,
-                message_count: 0,
-                unread_count: unread,
-            }];
-            self.folder_events.replace();
-            let _ = ui::clear(&self.widgets.folder_list);
-            if let Ok(row) = folder_row(&folders[0], self) {
-                let this = Rc::clone(self);
-                let folder = folders[0].clone();
-                if let Ok(revoker) = ui::on_click(&row, move || this.select_folder(folder.clone()))
-                {
-                    self.folder_events.keep(revoker);
-                    let _ = ui::append(&self.widgets.folder_list, &row);
-                }
-            }
-            self.hide_folder_status();
-            self.state().selection.folder = Some(FolderId::UNIFIED_INBOX);
-            self.state().folders = std::mem::take(&mut folders);
-            self.refresh_messages();
-            return;
-        }
-        let Some(account_id) = self.state().selection.account else {
-            self.clear_folders();
-            return;
-        };
-        let mut folders = match self.app.mailin.list_folders(&account_id) {
-            Ok(folders) => folders,
-            Err(error) => {
-                self.show_error(&error.to_string());
-                return;
-            }
-        };
-
-        // Add virtual Outbox folder at the end
-        let outbox_len = self.app.mailin.outbox_len().unwrap_or(0);
-        if outbox_len > 0 {
-            folders.push(Folder {
-                id: FolderId::OUTBOX, // UI virtual: Outbox
-                account_id,
-                name: "Outbox".to_owned(),
-                delimiter: "/".to_owned(),
-                role: FolderRole::Other,
-                uid_validity: None,
-                uid_next: None,
-                highest_modseq: None,
-                last_synced_at: None,
-                subscribed: true,
-                message_count: outbox_len,
-                // Queued mail is not "unread"; the badge renders
-                // message_count instead.
-                unread_count: 0,
-            });
-        }
-
-        let selected_id = self.state().selection.folder;
-        let index = mailin_core::resolve_folder_index(&folders, selected_id);
-
-        let _ = ui::clear(&self.widgets.folder_list);
-        self.folder_events.replace();
-        for folder in &folders {
-            if let Ok(row) = folder_row(folder, self) {
-                let this = Rc::clone(self);
-                let folder = folder.clone();
-                if let Ok(revoker) = ui::on_click(&row, move || this.select_folder(folder.clone()))
-                {
-                    self.folder_events.keep(revoker);
-                }
-                let _ = ui::append(&self.widgets.folder_list, &row);
-            }
-        }
-        if folders.is_empty() {
-            self.set_folder_status(
-                "Preparing folders…",
-                "Folders appear after the first synchronization.",
-                true,
-            );
-        } else {
-            self.hide_folder_status();
-        }
-        self.state().folders = folders;
-
-        match index {
-            Some(index) => {
-                // Look the folder up without indexing: the list may have
-                // changed in the meantime.
-                let Some(folder) = self.state().folders.get(index).cloned() else {
-                    return;
-                };
-                if self.state().selection.folder != Some(folder.id) {
-                    self.select_folder(folder);
-                }
-            }
-            None => {
-                // Only the virtual Outbox exists so far (or nothing at
-                // all): keep a "preparing" state and select the Inbox as
-                // soon as it arrives.
-                let _ = self.widgets.list_title.SetText("Preparing your mailbox…");
-                self.clear_messages();
-                self.set_message_empty(
-                    "Preparing your mailbox…",
-                    "Folders appear after the first synchronization.",
-                    None,
-                );
-            }
-        }
-    }
-
-    fn clear_folders(self: &Rc<Self>) {
-        self.folder_events.replace();
-        let _ = ui::clear(&self.widgets.folder_list);
-        self.set_folder_status(
-            "Preparing folders…",
-            "Folders appear after the first synchronization.",
-            true,
-        );
-        self.state().folders.clear();
-        self.clear_messages();
-    }
-
-    fn select_folder(self: &Rc<Self>, folder: Folder) {
-        let is_outbox = folder.id.is_outbox();
-        {
-            let mut state = self.state();
-            if state.selection.folder == Some(folder.id)
-                && !state.selection.search
-                && state.show_outbox == is_outbox
-            {
-                return;
-            }
-            state.selection.folder = Some(folder.id);
-            state.selection.message = None;
-            state.selection.search = false;
-            state.selection.query.clear();
-            state.selection.search_all = false;
-            state.show_outbox = is_outbox;
-            state.selection.limit = self.page_size();
-        }
-        // C4: remember the folder for this account across restarts, outside
-        // the selection lock so config I/O never blocks UI state access.
-        if let Some(account) = self.state().selection.account {
-            let folder_id = folder.id;
-            self.persist_ui(|config| {
-                config.ui.last_folders.insert(account, folder_id);
-            });
-        }
-        let _ = self.widgets.search.SetText("");
-        let _ = self.widgets.list_title.SetText(&folder_title(&folder));
-        // Rebuild the folder rows so the selected folder gets its tint.
-        self.refresh_folders();
-        self.show_reader_empty();
-        self.refresh_messages();
-        if !is_outbox && !folder.id.is_virtual_ui() {
-            let stale = folder
-                .last_synced_at
-                .is_none_or(|synced| format::now_unix().saturating_sub(synced) >= 60);
-            if stale {
-                self.app.engine.sync_folder(folder.id);
-            }
-        }
-    }
-
-    // ------------------------------------------------------------- messages
-
-    /// Apply a freshly saved configuration to the widgets that cache values
-    /// from it: the reader (HTML preference) and the message list (density,
-    /// page size).
-    fn apply_config(self: &Rc<Self>) {
-        let config = self.app.config();
-        self.html_mode
-            .store(config.ui.html_enabled, Ordering::Relaxed);
-        // The palette is refreshed by the preferences dialog before this
-        // callback runs; switching the root's requested theme now recolors the
-        // system-themed controls immediately instead of waiting for a restart.
-        let theme = match config.ui.theme {
-            mailin_core::Theme::System => mailin_winui_sys::ElementTheme::Default,
-            mailin_core::Theme::Light => mailin_winui_sys::ElementTheme::Light,
-            mailin_core::Theme::Dark => mailin_winui_sys::ElementTheme::Dark,
-        };
-        if let Err(error) = ui::set_requested_theme(&self.widgets.theme_root, theme) {
-            tracing::warn!(%error, "could not apply the live theme");
-        }
-        self.refresh_messages();
-        let message_id = self.state().selection.message;
-        if let Some(message_id) = message_id {
-            self.render_body(message_id);
-        }
-    }
-
-    fn page_size(&self) -> u32 {
-        self.app.config().ui.page_size.clamp(1, MAX_PAGE)
-    }
-
-    /// Write one UI-state change to the config file immediately (C4/C5).
-    /// Preferences are shared with the core, so workers observe the new values
-    /// on their next read too.
-    fn persist_ui(&self, edit: impl FnOnce(&mut mailin_core::Config)) {
-        let outcome = (|| -> anyhow::Result<()> {
-            let paths = mailin_core::Paths::discover()?;
-            let mut config = self
-                .app
-                .config
-                .write()
-                .unwrap_or_else(|error| error.into_inner());
-            edit(&mut config);
-            config.save(&paths)?;
-            Ok(())
-        })();
-        if let Err(error) = outcome {
-            tracing::warn!(%error, "could not persist UI state");
-        }
-    }
-
-    fn refresh_messages(self: &Rc<Self>) {
-        let (search, query, folder_id, limit, show_outbox, account_id, unified, search_all) = {
-            let state = self.state();
-            (
-                state.selection.search,
-                state.selection.query.clone(),
-                state.selection.folder,
-                state.selection.limit,
-                state.show_outbox,
-                state.selection.account,
-                state.selection.unified,
-                state.selection.search_all,
-            )
-        };
-        let _ = ui::set_visible(&self.widgets.search_scope, search);
-        let _ = ui::set_visible(&self.widgets.search_history, search);
-
-        if search {
-            if unified {
-                // Unified search has no single folder scope: search every
-                // account and merge by date, as the GTK client does.
-                let mut results = Vec::new();
-                let mut failure = None;
-                let account_ids: Vec<mailin_core::AccountId> = self
-                    .state()
-                    .accounts
-                    .iter()
-                    .map(|account| account.id)
-                    .collect();
-                for account in account_ids {
-                    match self
-                        .app
-                        .mailin
-                        .search_messages(&account, None, &query, SEARCH_LIMIT)
-                    {
-                        Ok(mut found) => results.append(&mut found),
-                        Err(error) => failure = Some(error.to_string()),
-                    }
-                }
-                results.sort_by_key(|message| std::cmp::Reverse(message.received_at));
-                results.truncate(SEARCH_LIMIT as usize);
-                if let Some(error) = failure {
-                    self.show_error(&error);
-                }
-                let count = results.len();
-                self.show_messages(results, format!("Results for “{query}” ({count})"), false);
-            } else {
-                let Some(account_id) = account_id else {
-                    return;
-                };
-                let result = if search_all {
-                    self.app.mailin.search(&account_id, &query, SEARCH_LIMIT)
-                } else {
-                    self.app
-                        .mailin
-                        .search_messages(&account_id, folder_id, &query, SEARCH_LIMIT)
-                };
-                match result {
-                    Ok(results) => {
-                        let count = results.len();
-                        self.show_messages(
-                            results,
-                            format!("Results for “{query}” ({count})"),
-                            false,
-                        );
-                    }
-                    Err(error) => self.show_error(&error.to_string()),
-                }
-            }
-            return;
-        }
-
-        if unified {
-            let account_ids: Vec<mailin_core::AccountId> = self
-                .state()
-                .accounts
-                .iter()
-                .map(|account| account.id)
-                .collect();
-            let limit = limit.max(self.page_size()).min(MAX_PAGE);
-            match self.app.mailin.list_messages_virtual(
-                mailin_core::model::VirtualFolderKind::UnifiedInbox,
-                &account_ids,
-                limit,
-                0,
-            ) {
-                Ok(rows) => {
-                    let more = rows.len() as u32 >= limit && limit < MAX_PAGE;
-                    let messages = rows.into_iter().map(|(message, _, _)| message).collect();
-                    self.show_messages(messages, "Unified Inbox".to_owned(), more);
-                }
-                Err(error) => self.show_error(&error.to_string()),
-            }
-            return;
-        }
-
-        if show_outbox {
-            let Some(account_id) = account_id else {
-                self.clear_messages();
-                return;
-            };
-            self.refresh_outbox(account_id);
-            return;
-        }
-
-        let Some(folder_id) = folder_id else {
-            self.clear_messages();
-            return;
-        };
-        let limit = limit.max(self.page_size());
-        let thread_mode = self.app.config().ui.thread_mode;
-        if thread_mode != mailin_core::config::ThreadMode::Off {
-            let title = self
-                .app
-                .mailin
-                .folder(folder_id)
-                .ok()
-                .flatten()
-                .map(|folder| folder_title(&folder))
-                .unwrap_or_else(|| "Messages".to_owned());
-            let more = false;
-            self.show_threaded_messages(folder_id, title, more);
-            return;
-        }
-        match self.app.mailin.list_messages(folder_id, 0, limit) {
-            Ok(messages) => {
-                let title = self
-                    .app
-                    .mailin
-                    .folder(folder_id)
-                    .ok()
-                    .flatten()
-                    .map(|folder| folder_title(&folder))
-                    .unwrap_or_else(|| "Messages".to_owned());
-                let more = messages.len() as u32 >= limit && limit < MAX_PAGE;
-                self.show_messages(messages, title, more);
-            }
-            Err(error) => self.show_error(&error.to_string()),
-        }
-    }
-
-    fn refresh_outbox(self: &Rc<Self>, account_id: AccountId) {
-        match self.app.mailin.list_outbox(&account_id) {
-            Ok(entries) => {
-                let title = format!("Outbox ({})", entries.len());
-                self.show_outbox_entries(entries, title);
-            }
-            Err(error) => self.show_error(&error.to_string()),
-        }
-    }
-
-    fn show_outbox_entries(self: &Rc<Self>, entries: Vec<OutboxEntry>, title: String) {
-        let now = format::now_unix();
-        let empty = entries.is_empty();
-        self.message_events.replace();
-        let _ = ui::clear(&self.widgets.message_list);
-        // Outbox rows are not messages; drop any message selection behind them.
-        self.reset_bulk_selection();
-        for entry in &entries {
-            if let Ok(row) = outbox_entry_row(entry, now) {
-                let this = Rc::clone(self);
-                let entry = entry.clone();
-                if let Ok(revoker) =
-                    ui::on_click(&row, move || this.select_outbox_entry(entry.clone()))
-                {
-                    self.message_events.keep(revoker);
-                }
-                let _ = ui::append(&self.widgets.message_list, &row);
-            }
-        }
-        self.state().outbox_entries = entries;
-        let _ = self.widgets.list_title.SetText(&title);
-        let empty_text = if empty {
-            "Outbox is empty"
-        } else {
-            "Select an entry to see actions"
-        };
-        if empty {
-            self.set_message_empty(empty_text, "", None);
-        } else {
-            self.hide_message_empty();
-        }
-        let _ = ui::set_visible(&self.widgets.load_more, false);
-        self.show_reader_empty();
-        // Show outbox action buttons, hide regular message buttons
-        let _ = ui::set_visible(&self.widgets.outbox_retry_button, true);
-        let _ = ui::set_visible(&self.widgets.outbox_discard_button, true);
-        let _ = ui::set_visible(&self.widgets.outbox_edit_button, true);
-        let _ = ui::set_visible(&self.widgets.archive_button, false);
-        let _ = ui::set_visible(&self.widgets.trash_button, false);
-        let _ = ui::set_visible(&self.widgets.junk_button, false);
-        // The selection survives a refresh as long as the entry is still in
-        // the list; an entry that disappeared is not selected any more.
-        {
-            let mut state = self.state();
-            let selected = state.outbox_selected;
-            let still_there =
-                selected.is_some_and(|id| state.outbox_entries.iter().any(|entry| entry.id == id));
-            state.outbox_selected = if still_there { selected } else { None };
-        }
-        self.update_outbox_actions();
-    }
-
-    fn show_messages(self: &Rc<Self>, messages: Vec<MessageHeader>, title: String, more: bool) {
-        let now = format::now_unix();
-        let empty = messages.is_empty();
-        // M3b-1 prep: compute structural diff for future incremental reconcile.
-        // Full row reuse requires retaining row/control refs and event revokers
-        // per message ID; runtime behavior must be verified on Windows CI.
-        let _list_diff = {
-            let old = self
-                .state()
-                .messages
-                .iter()
-                .map(|m| m.id)
-                .collect::<Vec<_>>();
-            let new_ids = messages.iter().map(|m| m.id).collect::<Vec<_>>();
-            mailin_core::list_diff::diff_by_id(&old, &new_ids, |id| *id)
-        };
-        let identical_ids = _list_diff.removed_desc.is_empty()
-            && _list_diff.inserted_count() == 0
-            && _list_diff
-                .reuse
-                .iter()
-                .enumerate()
-                .all(|(i, o)| *o == Some(i));
-        let _ = identical_ids; // reserved for incremental fast-path (Windows CI)
-
-        // Rebuild state: restore the scroll offset and the keyboard cursor
-        // when the rebuilt view is the same view.
-        let (scroll_offset, prior_key, prior_focus) = {
-            let state = self.state();
-            (
-                self.widgets.message_scroll.VerticalOffset().ok(),
-                (
-                    state.selection.folder,
-                    state.selection.search,
-                    state.selection.query.clone(),
-                    state.show_outbox,
-                ),
-                state.focus,
-            )
-        };
-
-        self.message_events.replace();
-        let _ = ui::clear(&self.widgets.message_list);
-        self.checkboxes.borrow_mut().clear();
-        // The ticked set never outlives the rows that are on screen.
-        let visible: BTreeSet<MessageId> = messages.iter().map(|message| message.id).collect();
-        let selected = {
-            let mut state = self.state();
-            state.selected.retain(|id| visible.contains(id));
-            state.selected.clone()
-        };
-        // Keep the keyboard cursor if the focused message is still on screen.
-        let focus = prior_focus.filter(|id| visible.contains(id));
-        {
-            let mut state = self.state();
-            state.focus = focus;
-        }
-        self.checkboxes_by_id.borrow_mut().clear();
-        self.rows_by_id.borrow_mut().clear();
-        self.actions_by_id.borrow_mut().clear();
-        let quick_actions_enabled = self.app.config().ui.quick_actions;
-        let quick_action_items = self.app.config().ui.quick_action_items.clone();
-        for message in &messages {
-            let ticked = selected.contains(&message.id);
-            let density = self.app.config().ui.message_list_density;
-            if let Ok((row, button, checkbox, actions_bar, chevron)) = message_row(
-                message,
-                now,
-                density,
-                ticked,
-                false,
-                self.selection_mode.get(),
-            ) {
-                // The flat view does not expand threads: the control only
-                // says that the row is a thread root.
-                if let Some(chevron) = &chevron {
-                    let _ = ui::set_enabled(chevron, false);
-                    let _ = AutomationProperties::SetName(chevron, "Thread root");
-                }
-                let id = message.id;
-                let this = Rc::clone(self);
-                let open = message.clone();
-                if let Ok(revoker) = ui::on_click(&button, move || {
-                    this.set_focus(Some(id));
-                    this.open_message(open.clone())
-                }) {
-                    self.message_events.keep(revoker);
-                }
-                if let Ok(toggle) = checkbox.cast::<IToggleButton>() {
-                    if let Ok(revoker) = toggle.Checked({
-                        let this = Rc::clone(self);
-                        move |_, _| {
-                            this.set_selected(id, true);
-                            this.set_focus(Some(id));
-                        }
-                    }) {
-                        self.message_events.keep(revoker);
-                    }
-                    if let Ok(revoker) = toggle.Unchecked({
-                        let this = Rc::clone(self);
-                        move |_, _| {
-                            this.set_selected(id, false);
-                            this.set_focus(Some(id));
-                        }
-                    }) {
-                        self.message_events.keep(revoker);
-                    }
-                }
-                // Quick actions: populate the bar and wire hover handlers.
-                if quick_actions_enabled && let Some(actions_bar) = &actions_bar {
-                    for action in &quick_action_items {
-                        if let Ok(btn) =
-                            ui::button(action.label(), Some(action.label()), Some(action.label()))
-                        {
-                            let this = Rc::clone(self);
-                            let action = *action;
-                            let mid = id;
-                            if let Ok(revoker) = ui::on_click(&btn, move || {
-                                this.run_quick_action(action, mid);
-                            }) {
-                                self.message_events.keep(revoker);
-                            }
-                            let _ = ui::append(actions_bar, &btn);
-                        }
-                    }
-                    // PointerEntered → show actions bar.
-                    if let Ok(element) = row.cast::<mailin_winui_sys::IUIElement>() {
-                        let bar = actions_bar.clone();
-                        if let Ok(revoker) = element.PointerEntered(move |_, _| {
-                            let _ = ui::set_visible(&bar, true);
-                        }) {
-                            self.message_events.keep(revoker);
-                        }
-                        // PointerExited → hide actions bar.
-                        let bar = actions_bar.clone();
-                        if let Ok(revoker) = element.PointerExited(move |_, _| {
-                            let _ = ui::set_visible(&bar, false);
-                        }) {
-                            self.message_events.keep(revoker);
-                        }
-                    }
-                }
-                self.checkboxes_by_id
-                    .borrow_mut()
-                    .insert(id, checkbox.clone());
-                self.checkboxes.borrow_mut().push(checkbox);
-                self.rows_by_id.borrow_mut().insert(id, button.clone());
-                if let Some(bar) = &actions_bar {
-                    self.actions_by_id.borrow_mut().insert(id, bar.clone());
-                }
-                // U22: the row is focusable by keyboard; moving XAML focus
-                // onto it moves the keyboard cursor too (and reveals the
-                // row's quick actions via `set_focus`).
-                if let Ok(element) = button.cast::<mailin_winui_sys::IUIElement>() {
-                    let this_weak = Rc::downgrade(self);
-                    if let Ok(revoker) = element.GotFocus(move |_, _| {
-                        if let Some(this) = this_weak.upgrade() {
-                            this.set_focus(Some(id));
-                        }
-                    }) {
-                        self.message_events.keep(revoker);
-                    }
-                }
-                let _ = ui::append(&self.widgets.message_list, &row);
-            }
-        }
-        self.state().messages = messages;
-        let _ = self.widgets.list_title.SetText(&title);
-        self.set_message_empty_for_list(empty);
-        let _ = ui::set_visible(&self.widgets.load_more, more);
-        // Show regular message buttons, hide outbox buttons
-        let _ = ui::set_visible(&self.widgets.outbox_retry_button, false);
-        let _ = ui::set_visible(&self.widgets.outbox_discard_button, false);
-        let _ = ui::set_visible(&self.widgets.outbox_edit_button, false);
-        let _ = ui::set_visible(&self.widgets.archive_button, true);
-        let _ = ui::set_visible(&self.widgets.trash_button, true);
-        let _ = ui::set_visible(&self.widgets.junk_button, true);
-        // Restore the scroll offset when the rebuilt view is the same view.
-        let current_key = {
-            let state = self.state();
-            (
-                state.selection.folder,
-                state.selection.search,
-                state.selection.query.clone(),
-                state.show_outbox,
-            )
-        };
-        if let Some(offset) = scroll_offset
-            && current_key == prior_key
-        {
-            let _ = self.widgets.message_scroll.ScrollToVerticalOffset(offset);
-        }
-        if let Some(focus) = self.state().focus {
-            self.style_focused_row(focus, true);
-        }
-        self.apply_selection_mode();
-    }
-
-    /// Show messages with threaded/conversation view.
-    fn show_threaded_messages(self: &Rc<Self>, folder_id: FolderId, title: String, more: bool) {
-        let thread_mode = self.app.config().ui.thread_mode;
-        if thread_mode == mailin_core::config::ThreadMode::Off {
-            // Fall back to flat view
-            let limit = self.state().selection.limit.max(self.page_size());
-            if let Ok(messages) = self.app.mailin.list_messages(folder_id, 0, limit) {
-                self.show_messages(messages, title, more);
-            }
-            return;
-        }
-
-        let now = format::now_unix();
-
-        // Fetch thread roots
-        let limit = self.state().selection.limit.max(self.page_size());
-        let roots = match self.app.mailin.store().get_thread_roots(folder_id, limit) {
-            Ok(r) => r,
-            Err(e) => {
-                self.show_error(&e.to_string());
-                return;
-            }
-        };
-
-        // Build flat list: roots + expanded replies
-        let mut flat_messages = Vec::new();
-        let expanded = self.state().expanded_threads.clone();
-
-        for root in &roots {
-            flat_messages.push(root.clone());
-            let root_key = root.thread_root_key.as_ref().or(root.message_id.as_ref());
-            if let Some(key) = root_key
-                && expanded.contains(key)
-                && let Ok(replies) = self.app.mailin.store().list_thread_replies(key)
-            {
-                // Fetch replies for this thread
-                for mut reply in replies {
-                    reply.thread_depth = 1; // All replies at depth 1 for flat view
-                    flat_messages.push(reply);
-                }
-            }
-        }
-
-        let empty = flat_messages.is_empty();
-
-        // Rebuild state: restore the scroll offset and the keyboard cursor
-        // when the rebuilt view is the same view.
-        let (scroll_offset, prior_key, prior_focus) = {
-            let state = self.state();
-            (
-                self.widgets.message_scroll.VerticalOffset().ok(),
-                (
-                    state.selection.folder,
-                    state.selection.search,
-                    state.selection.query.clone(),
-                    state.show_outbox,
-                ),
-                state.focus,
-            )
-        };
-
-        self.message_events.replace();
-        let _ = ui::clear(&self.widgets.message_list);
-        self.checkboxes.borrow_mut().clear();
-        self.checkboxes_by_id.borrow_mut().clear();
-        self.rows_by_id.borrow_mut().clear();
-        self.actions_by_id.borrow_mut().clear();
-        let visible: BTreeSet<MessageId> = flat_messages.iter().map(|message| message.id).collect();
-        let selected = {
-            let mut state = self.state();
-            state.selected.retain(|id| visible.contains(id));
-            state.selected.clone()
-        };
-        // Keep the keyboard cursor if the focused message is still on screen.
-        let focus = prior_focus.filter(|id| visible.contains(id));
-        {
-            let mut state = self.state();
-            state.focus = focus;
-        }
-        let quick_actions_enabled = self.app.config().ui.quick_actions;
-        let quick_action_items = self.app.config().ui.quick_action_items.clone();
-        for message in &flat_messages {
-            let ticked = selected.contains(&message.id);
-            let density = self.app.config().ui.message_list_density;
-            let root_key = message
-                .thread_root_key
-                .as_ref()
-                .or(message.message_id.as_ref())
-                .cloned();
-            let thread_expanded = root_key.as_ref().is_some_and(|key| expanded.contains(key));
-            if let Ok((row, button, checkbox, actions_bar, chevron)) = message_row(
-                message,
-                now,
-                density,
-                ticked,
-                thread_expanded,
-                self.selection_mode.get(),
-            ) {
-                // The chevron expands and collapses the thread.
-                if let Some(chevron) = &chevron
-                    && let Some(key) = root_key
-                    && let Ok(toggle) = chevron.cast::<IToggleButton>()
-                {
-                    let key_expand = key.clone();
-                    if let Ok(revoker) = toggle.Checked({
-                        let this = Rc::clone(self);
-                        move |_, _| this.set_thread_expanded(&key_expand, true)
-                    }) {
-                        self.message_events.keep(revoker);
-                    }
-                    if let Ok(revoker) = toggle.Unchecked({
-                        let this = Rc::clone(self);
-                        move |_, _| this.set_thread_expanded(&key, false)
-                    }) {
-                        self.message_events.keep(revoker);
-                    }
-                }
-                let id = message.id;
-                let this = Rc::clone(self);
-                let open = message.clone();
-                if let Ok(revoker) = ui::on_click(&button, move || {
-                    this.set_focus(Some(id));
-                    this.open_message(open.clone())
-                }) {
-                    self.message_events.keep(revoker);
-                }
-                if let Ok(toggle) = checkbox.cast::<IToggleButton>() {
-                    if let Ok(revoker) = toggle.Checked({
-                        let this = Rc::clone(self);
-                        move |_, _| {
-                            this.set_selected(id, true);
-                            this.set_focus(Some(id));
-                        }
-                    }) {
-                        self.message_events.keep(revoker);
-                    }
-                    if let Ok(revoker) = toggle.Unchecked({
-                        let this = Rc::clone(self);
-                        move |_, _| {
-                            this.set_selected(id, false);
-                            this.set_focus(Some(id));
-                        }
-                    }) {
-                        self.message_events.keep(revoker);
-                    }
-                }
-                // Quick actions: populate the bar and wire hover handlers.
-                if quick_actions_enabled && let Some(actions_bar) = &actions_bar {
-                    for action in &quick_action_items {
-                        if let Ok(btn) =
-                            ui::button(action.label(), Some(action.label()), Some(action.label()))
-                        {
-                            let this = Rc::clone(self);
-                            let action = *action;
-                            let mid = id;
-                            if let Ok(revoker) = ui::on_click(&btn, move || {
-                                this.run_quick_action(action, mid);
-                            }) {
-                                self.message_events.keep(revoker);
-                            }
-                            let _ = ui::append(actions_bar, &btn);
-                        }
-                    }
-                    // PointerEntered → show actions bar.
-                    if let Ok(element) = row.cast::<mailin_winui_sys::IUIElement>() {
-                        let bar = actions_bar.clone();
-                        if let Ok(revoker) = element.PointerEntered(move |_, _| {
-                            let _ = ui::set_visible(&bar, true);
-                        }) {
-                            self.message_events.keep(revoker);
-                        }
-                        // PointerExited → hide actions bar.
-                        let bar = actions_bar.clone();
-                        if let Ok(revoker) = element.PointerExited(move |_, _| {
-                            let _ = ui::set_visible(&bar, false);
-                        }) {
-                            self.message_events.keep(revoker);
-                        }
-                    }
-                }
-                // U22: the row is focusable by keyboard; moving XAML focus
-                // onto it moves the keyboard cursor too (and reveals the
-                // row's quick actions via `set_focus`).
-                if let Ok(element) = button.cast::<mailin_winui_sys::IUIElement>() {
-                    let this_weak = Rc::downgrade(self);
-                    if let Ok(revoker) = element.GotFocus(move |_, _| {
-                        if let Some(this) = this_weak.upgrade() {
-                            this.set_focus(Some(id));
-                        }
-                    }) {
-                        self.message_events.keep(revoker);
-                    }
-                }
-                self.checkboxes_by_id
-                    .borrow_mut()
-                    .insert(message.id, checkbox.clone());
-                self.checkboxes.borrow_mut().push(checkbox);
-                self.rows_by_id
-                    .borrow_mut()
-                    .insert(message.id, button.clone());
-                if let Some(bar) = &actions_bar {
-                    self.actions_by_id
-                        .borrow_mut()
-                        .insert(message.id, bar.clone());
-                }
-                let _ = ui::append(&self.widgets.message_list, &row);
-            }
-        }
-        self.state().messages = flat_messages;
-        let _ = self.widgets.list_title.SetText(&title);
-        self.set_message_empty_for_list(empty);
-        let _ = ui::set_visible(&self.widgets.load_more, more);
-        // Show regular message buttons, hide outbox buttons
-        let _ = ui::set_visible(&self.widgets.outbox_retry_button, false);
-        let _ = ui::set_visible(&self.widgets.outbox_discard_button, false);
-        let _ = ui::set_visible(&self.widgets.outbox_edit_button, false);
-        let _ = ui::set_visible(&self.widgets.archive_button, true);
-        let _ = ui::set_visible(&self.widgets.trash_button, true);
-        let _ = ui::set_visible(&self.widgets.junk_button, true);
-        // Restore the scroll offset when the rebuilt view is the same view.
-        let current_key = {
-            let state = self.state();
-            (
-                state.selection.folder,
-                state.selection.search,
-                state.selection.query.clone(),
-                state.show_outbox,
-            )
-        };
-        if let Some(offset) = scroll_offset
-            && current_key == prior_key
-        {
-            let _ = self.widgets.message_scroll.ScrollToVerticalOffset(offset);
-        }
-        if let Some(focus) = self.state().focus {
-            self.style_focused_row(focus, true);
-        }
-        self.apply_selection_mode();
-    }
-
-    fn clear_messages(self: &Rc<Self>) {
-        self.message_events.replace();
-        let _ = ui::clear(&self.widgets.message_list);
-        self.reset_bulk_selection();
-        {
-            let mut state = self.state();
-            state.messages.clear();
-            state.selection.message = None;
-        }
-        self.set_message_empty("No messages", "", None);
-        let _ = ui::set_visible(&self.widgets.load_more, false);
-        self.show_reader_empty();
-    }
-
-    fn request_more(self: &Rc<Self>) {
-        {
-            let mut state = self.state();
-            if state.selection.search {
-                return;
-            }
-            state.selection.limit = (state.selection.limit + self.page_size()).min(MAX_PAGE);
-        }
-        self.refresh_messages();
-    }
-
-    fn refresh_search_history(&self, account: mailin_core::AccountId) {
-        let queries = self
-            .app
-            .mailin
-            .search_history(&account)
-            .into_iter()
-            .map(|entry| entry.query)
-            .collect::<Vec<_>>();
-        self.programmatic.store(true, Ordering::Relaxed);
-        let _ = ui::clear_items(&self.widgets.search_history);
-        let _ = ui::add_combo_item(&self.widgets.search_history, "Recent searches");
-        for query in &queries {
-            let _ = ui::add_combo_item(&self.widgets.search_history, query);
-        }
-        ui::select_index(&self.widgets.search_history, 0);
-        self.programmatic.store(false, Ordering::Relaxed);
-        self.state().search_queries = queries;
-    }
-
-    fn run_search(self: &Rc<Self>) {
-        let query = ui::text_value(&self.widgets.search).trim().to_owned();
-        if query.is_empty() {
-            self.clear_search();
-            return;
-        }
-        let search_all = ui::selected_index(&self.widgets.search_scope) == 1;
-        if let Some(account) = self.state().selection.account {
-            let folder = (!search_all)
-                .then(|| self.state().selection.folder)
-                .flatten();
-            if let Err(error) = self
-                .app
-                .mailin
-                .add_search_history(&account, query.clone(), folder)
-            {
-                tracing::warn!(%error, "could not store the search history");
-            }
-            self.refresh_search_history(account);
-        }
-        {
-            let mut state = self.state();
-            state.selection.search = true;
-            state.selection.query = query;
-            state.selection.search_all = search_all;
-        }
-        self.refresh_messages();
-    }
-
-    fn clear_search(self: &Rc<Self>) {
-        let was_searching = {
-            let mut state = self.state();
-            let was_searching = state.selection.search;
-            state.selection.search = false;
-            state.selection.query.clear();
-            state.selection.search_all = false;
-            was_searching
-        };
-        if was_searching {
-            self.programmatic.store(true, Ordering::Relaxed);
-            ui::select_index(&self.widgets.search_scope, 0);
-            ui::select_index(&self.widgets.search_history, 0);
-            self.programmatic.store(false, Ordering::Relaxed);
-            self.refresh_messages();
-        }
-    }
-
-    // --------------------------------------------------------------- reader
-
-    fn open_message(self: &Rc<Self>, message: MessageHeader) {
-        let is_draft = message.is_draft()
-            || self
-                .state()
-                .folders
-                .iter()
-                .find(|folder| folder.id == message.folder_id)
-                .is_some_and(|folder| folder.role == FolderRole::Drafts);
-        if is_draft {
-            let body = self
-                .app
-                .mailin
-                .message_body(message.id)
-                .ok()
-                .flatten()
-                .and_then(|(text, _)| text);
-            let draft = mailin_core::compose::draft_from_header(&message, body.as_deref());
-            self.open_compose(draft);
-            return;
-        }
-
-        {
-            let mut state = self.state();
-            state.selection.message = Some(message.id);
-            if state.remote_allowed != Some(message.id) {
-                state.remote_allowed = None;
-            }
-        }
-        // On a narrow window the reader replaces the list, so close the
-        // folder overlay too and give the message the whole width.
-        if self.window_width.get() < BREAKPOINT_MOBILE {
-            self.sidebar_open.set(false);
-        }
-        let _ = ui::set_visible(&self.widgets.reader_empty, false);
-        let _ = ui::set_visible(&self.widgets.reader_content, true);
-        self.reader_open.set(true);
-        self.apply_pane_layout();
-        self.pgp_shown.store(false, Ordering::Relaxed);
-        self.render_headers(&message);
-        self.render_attachments(message.id);
-        self.render_body(message.id);
-        self.update_actions(&message);
-        if self.app.config().ui.mark_read_on_open && !message.is_seen() {
-            self.app
-                .engine
-                .set_flags(message.id, vec!["\\Seen".to_owned()], Vec::new());
-        }
-    }
-
-    // ----------------------------------------------------------- outbox actions
-
-    /// Remember the picked outbox entry and enable the actions that work on
-    /// it. The entry id identifies the entry, so the selection survives a
-    /// refresh as long as the entry is still in the list.
-    fn select_outbox_entry(self: &Rc<Self>, entry: OutboxEntry) {
-        {
-            let mut state = self.state();
-            state.outbox_selected = Some(entry.id);
-        }
-        self.update_outbox_actions();
-    }
-
-    /// Enable or disable the outbox actions. They only make sense with a
-    /// selected entry: acting on an arbitrary one would be a guess.
-    fn update_outbox_actions(&self) {
-        let selected = self.state().outbox_selected.is_some();
-        let _ = ui::set_enabled(&self.widgets.outbox_retry_button, selected);
-        let _ = ui::set_enabled(&self.widgets.outbox_discard_button, selected);
-        let _ = ui::set_enabled(&self.widgets.outbox_edit_button, selected);
-    }
-
-    /// The outbox entry the user picked, if it is still in the list.
-    fn selected_outbox_entry(&self) -> Option<OutboxEntry> {
-        let id = self.state().outbox_selected?;
-        self.state()
-            .outbox_entries
-            .iter()
-            .find(|entry| entry.id == id)
-            .cloned()
-    }
-
-    fn outbox_retry_selected(self: &Rc<Self>) {
-        let Some(account_id) = self.state().selection.account else {
-            return;
-        };
-        let Some(entry) = self.selected_outbox_entry() else {
-            return;
-        };
-        self.app.engine.retry_outbox(account_id, entry.id);
-        self.show_banner("Retrying…");
-    }
-
-    /// Detail text shared by every permanent-delete confirmation.
-    const PERMANENT_DELETE_DETAIL: &'static str = "The selected messages will be deleted from the server and from local storage. This cannot be undone.";
-
-    /// Show a modal confirmation before an irreversible deletion. Dismissing
-    /// the dialog with Cancel/Esc/close never calls `on_confirm`; confirming
-    /// calls it exactly once. Modelled on `outbox_discard_selected` so all
-    /// delete paths share one lifetime pattern.
-    fn confirm_destructive(
-        self: &Rc<Self>,
-        title: &str,
-        detail: &str,
-        ok_label: &str,
-        on_confirm: impl FnOnce() + 'static,
-    ) {
-        let Ok(xaml_root) = ui::window_xaml_root(&self.widgets.window) else {
-            self.show_error("The window is not ready yet");
-            return;
-        };
-        let Some(dialog) = self.require(ContentDialog::new(), "create the confirmation") else {
-            return;
-        };
-        let Some(title_text) = self.require(ui::text(title), "write the confirmation title") else {
-            return;
-        };
-        let _ = dialog.SetTitle(&title_text);
-        let Some(body) = self.require(ui::text(detail), "write the confirmation text") else {
-            return;
-        };
-        let _ = ui::set_content(&dialog, &body);
-        let _ = dialog.SetPrimaryButtonText(ok_label);
-        let _ = dialog.SetCloseButtonText("Cancel");
-        let _ = dialog.SetDefaultButton(ContentDialogButton::Close);
-
-        // Only one modal is open at a time; retire the previous subscriptions
-        // before subscribing to this one.
-        self.dialog_events.replace();
-        let callback = std::cell::RefCell::new(Some(on_confirm));
-        if let Ok(revoker) = dialog.PrimaryButtonClick(move |_, _| {
-            if let Some(callback) = callback.borrow_mut().take() {
-                callback();
-            }
-        }) {
-            self.dialog_events.keep(revoker);
-        }
-        let _ = ui::set_xaml_root(&dialog, &xaml_root);
-        // Keep the dialog alive for as long as it is shown.
-        self.keep_dialog(dialog.clone());
-        let _ = dialog.ShowAsync();
-    }
-
-    /// Discarding a queued message cannot be undone, so the user has to
-    /// confirm it — and the confirmation names the entry that is about to go.
-    fn outbox_discard_selected(self: &Rc<Self>) {
-        let Some(account_id) = self.state().selection.account else {
-            return;
-        };
-        let Some(entry) = self.selected_outbox_entry() else {
-            return;
-        };
-        let Ok(xaml_root) = ui::window_xaml_root(&self.widgets.window) else {
-            self.show_error("The window is not ready yet");
-            return;
-        };
-        let Some(dialog) = self.require(ContentDialog::new(), "create the confirmation") else {
-            return;
-        };
-        let Some(title) = self.require(ui::text("Discard queued message?"), "write the title")
-        else {
-            return;
-        };
-        let _ = dialog.SetTitle(&title);
-        let Some(body) = self.require(
-            ui::text(&format!(
-                "The queued message to {} will be removed from the outbox. This cannot be undone.",
-                outbox_entry_recipient(&entry)
-            )),
-            "write the confirmation text",
-        ) else {
-            return;
-        };
-        let _ = ui::set_content(&dialog, &body);
-        let _ = dialog.SetPrimaryButtonText("Discard");
-        let _ = dialog.SetCloseButtonText("Cancel");
-        let _ = dialog.SetDefaultButton(ContentDialogButton::Close);
-        // The previous dialog is closed by now: its subscriptions can go.
-        self.dialog_events.replace();
-        let this = Rc::clone(self);
-        let entry_id = entry.id;
-        if let Ok(revoker) = dialog.PrimaryButtonClick(move |_, _| {
-            this.app.engine.cancel_outbox(account_id, entry_id);
-            this.show_banner("Discarding…");
-            // The entry is gone, so the selection must not point at it any
-            // more.
-            this.clear_outbox_selection();
-        }) {
-            self.dialog_events.keep(revoker);
-        }
-        let _ = ui::set_xaml_root(&dialog, &xaml_root);
-        // The dialog object is shared with the front-end after this call:
-        // keep it alive until the next one replaces it.
-        self.keep_dialog(dialog.clone());
-        let _ = dialog.ShowAsync();
-    }
-
-    fn outbox_edit_selected(self: &Rc<Self>) {
-        let Some(account_id) = self.state().selection.account else {
-            return;
-        };
-        let Some(entry) = self.selected_outbox_entry() else {
-            return;
-        };
-        let Ok(env) = serde_json::from_str::<OutgoingEnvelope>(&entry.envelope_json) else {
-            self.show_error("The queued message has no readable envelope");
-            return;
-        };
-        let mut draft = OutgoingMessage {
-            from_name: String::new(),
-            from_addr: env.from,
-            to: env.to.join(", "),
-            cc: env.cc.join(", "),
-            bcc: env.bcc.join(", "),
-            subject: String::new(),
-            body: String::new(),
-            html_body: None,
-            in_reply_to: None,
-            references: Vec::new(),
-            draft_key: None,
-            attachments: Vec::new(),
-        };
-        // Parse the raw message to get subject and body
-        if let Some(parsed) = mail_parser::MessageParser::default().parse(&entry.raw) {
-            draft.subject = parsed.subject().unwrap_or_default().to_owned();
-            if let Some(text) = parsed.body_text(0) {
-                draft.body = text.to_string();
-            }
-        }
-        // The composer is opened first: cancelling the queued entry before
-        // the draft is on screen would destroy the message whenever opening
-        // the composer fails.
-        if self.open_compose_checked(draft) {
-            self.app.engine.cancel_outbox(account_id, entry.id);
-            self.clear_outbox_selection();
-        }
-    }
-
-    /// Forget the picked outbox entry and disable the actions that need one.
-    fn clear_outbox_selection(&self) {
-        {
-            let mut state = self.state();
-            state.outbox_selected = None;
-        }
-        self.update_outbox_actions();
-    }
-
-    fn render_headers(&self, message: &MessageHeader) {
-        let _ = self
-            .widgets
-            .reader_subject
-            .SetText(&format::subject_label(message));
-        let _ = self.widgets.reader_from.SetText(&message.from_display());
-
-        if message.to_addrs.is_empty() {
-            let _ = ui::set_visible(&self.widgets.reader_to, false);
-        } else {
-            let _ = self
-                .widgets
-                .reader_to
-                .SetText(&format!("To: {}", message.to_addrs));
-            let _ = ui::set_visible(&self.widgets.reader_to, true);
-        }
-        if message.cc_addrs.is_empty() {
-            let _ = ui::set_visible(&self.widgets.reader_cc, false);
-        } else {
-            let _ = self
-                .widgets
-                .reader_cc
-                .SetText(&format!("Cc: {}", message.cc_addrs));
-            let _ = ui::set_visible(&self.widgets.reader_cc, true);
-        }
-
-        let timestamp = message.sent_at.unwrap_or(message.received_at);
-        let _ = self
-            .widgets
-            .reader_date
-            .SetText(&format::full_date(timestamp));
-    }
-
-    // Helper: find the header for a message, preferring cached list over store lookup
-    fn header_for(&self, message_id: MessageId) -> Option<MessageHeader> {
-        // The cached lookup must not hold the state lock while the store is
-        // read, so the list is searched in a scoped block.
-        let cached = {
-            let state = self.state();
-            state
-                .messages
-                .iter()
-                .find(|message| message.id == message_id)
-                .cloned()
-        };
-        cached.or_else(|| self.app.mailin.message(message_id).ok().flatten())
-    }
-
-    /// Account that owns a message, derived from its folder rather than the
-    /// current selection. This matters in the unified inbox and in search
-    /// results, where the selected account may be none or a different one.
-    fn account_for_message(&self, message_id: MessageId) -> Option<mailin_core::AccountId> {
-        let folder_id = self.header_for(message_id)?.folder_id;
-        self.app
-            .mailin
-            .folder(folder_id)
-            .ok()
-            .flatten()
-            .map(|folder| folder.account_id)
-    }
-
-    // Whether the account behind the open message trusts `domain` for remote
-    // content. Reads from the store so changes via the account dialog or the
-    // banner's trust button are picked up immediately.
-    fn sender_domain_allowed(&self, message_id: MessageId, domain: &str) -> bool {
-        self.account_for_message(message_id)
-            .and_then(|id| self.app.mailin.account(&id).ok().flatten())
-            .is_some_and(|account| account.remote_domain_allowed(domain))
-    }
-
-    // Persist "always allow" for the sender's domain on the current account
-    // and re-render the message with remote content enabled.
-    fn trust_current_sender(self: &Rc<Self>) {
-        let Some(message_id) = self.state().selection.message else {
-            return;
-        };
-        let Some(account_id) = self.account_for_message(message_id) else {
-            return;
-        };
-        let Some(domain) = self
-            .header_for(message_id)
-            .and_then(|header| header.from_domain().map(str::to_owned))
-        else {
-            return;
-        };
-        let Some(mut account) = self.app.mailin.account(&account_id).ok().flatten() else {
-            return;
-        };
-        if account.allow_remote_domain(&domain)
-            && let Err(error) = self.app.mailin.save_account(&account, None)
-        {
-            tracing::error!(%error, "failed to save trusted domain");
-            return;
-        }
-        self.state().remote_allowed = Some(message_id);
-        let _ = ui::set_visible(&self.widgets.remote_panel, false);
-        self.render_body(message_id);
-    }
-
-    /// Show or hide the find bar (F3).
-    fn toggle_find_bar(self: &Rc<Self>) {
-        if self.find_open.get() {
-            self.hide_find_bar();
-        } else {
-            self.show_find_bar();
-        }
-    }
-
-    /// Open the find bar. Only the HTML reader can be searched; the
-    /// plain-text view has no search support.
-    fn show_find_bar(self: &Rc<Self>) {
-        if !self.html_mode.load(Ordering::Relaxed) {
-            self.show_banner("Find works in the HTML view of a message.");
-            return;
-        }
-        self.find_open.set(true);
-        let _ = ui::set_visible(&self.widgets.find_bar, true);
-        if let Ok(element) = self.widgets.find_entry.cast::<IUIElement>() {
-            let _ = element.Focus(mailin_winui_sys::FocusState::Programmatic);
-        }
-    }
-
-    /// Close the find bar and drop the match highlights.
-    fn hide_find_bar(&self) {
-        let was_open = self.find_open.replace(false);
-        let _ = ui::set_visible(&self.widgets.find_bar, false);
-        let _ = self.widgets.find_status.SetText("");
-        if was_open {
-            self.find_clear();
-        }
-    }
-
-    /// Search the open message and highlight every match.
-    fn find_in_message(&self, query: &str) {
-        if query.trim().is_empty() {
-            self.find_clear();
-            return;
-        }
-        let script = format!(
-            "__mailinFind({});",
-            serde_json::to_string(query).unwrap_or_else(|_| "\"\"".to_owned())
-        );
-        if let Err(error) = self.widgets.body_html.ExecuteScriptAsync(&script) {
-            tracing::warn!(%error, "could not run the find script");
-        }
-    }
-
-    /// Move to the next (delta = 1) or previous (delta = -1) match.
-    fn find_step(&self, delta: i32) {
-        let script = format!("__mailinFindStep({delta});");
-        if let Err(error) = self.widgets.body_html.ExecuteScriptAsync(&script) {
-            tracing::warn!(%error, "could not run the find script");
-        }
-    }
-
-    /// Remove the match highlights from the reader.
-    fn find_clear(&self) {
-        if let Err(error) = self
-            .widgets
-            .body_html
-            .ExecuteScriptAsync("__mailinFindClear();")
-        {
-            tracing::warn!(%error, "could not clear the find highlights");
-        }
-    }
-
-    fn render_body(self: &Rc<Self>, message_id: MessageId) {
-        let html_mode = self.html_mode.load(Ordering::Relaxed);
-        // A new message replaces the reader content: the previous search
-        // and its highlights belong to the old document.
-        self.hide_find_bar();
-        let _ = ui::set_visible(&self.widgets.body_plain, false);
-        let _ = ui::set_visible(&self.widgets.body_html, false);
-        let _ = ui::set_visible(&self.widgets.remote_panel, false);
-        // M4-D: the inline-image notice is recomputed for every message.
-        let _ = ui::set_visible(&self.widgets.body_notice, false);
-
-        // OpenPGP messages are unwrapped on demand.
-        if let Ok(Some(pgp)) = self.app.mailin.pgp_mime(message_id) {
-            if self.pgp_shown.load(Ordering::Relaxed) {
-                self.decrypt_pgp_body(message_id);
-                return;
-            }
-            let encrypted = pgp.kind == mailin_core::PgpMimeKind::Encrypted;
-            let _ = self.widgets.pgp_status.SetText(if encrypted {
-                "This message is encrypted with OpenPGP. Decrypt it to read the content."
-            } else {
-                "This message is signed with OpenPGP. Verify it to check the signature and read the content."
-            });
-            let _ = ui::set_button_label(
-                &self.widgets.pgp_action,
-                if encrypted { "Decrypt" } else { "Verify" },
-            );
-            let _ = ui::set_enabled(&self.widgets.pgp_action, true);
-            let _ = ui::set_visible(&self.widgets.pgp_panel, true);
-            let _ = ui::set_enabled(&self.widgets.html_button, false);
-            return;
-        }
-        let _ = ui::set_visible(&self.widgets.pgp_panel, false);
-
-        let Ok(body) = self.app.mailin.message_body(message_id) else {
-            let _ = self
-                .widgets
-                .body_text
-                .SetText("Could not read this message.");
-            let _ = ui::set_visible(&self.widgets.body_plain, true);
-            return;
-        };
-        match body {
-            Some((text, html)) => {
-                let has_text = text.as_deref().is_some_and(|text| !text.trim().is_empty());
-                let has_html = html.as_deref().is_some_and(|html| !html.trim().is_empty());
-                let want_html = has_html && html_mode;
-
-                let _ = ui::set_enabled(&self.widgets.html_button, has_html);
-                let label = if want_html {
-                    "Show plain text"
-                } else {
-                    "Show HTML"
-                };
-                let _ = ui::set_button_label(&self.widgets.html_button, label);
-
-                if want_html {
-                    let html_body = html.as_deref().unwrap_or_default();
-                    // Determine sender domain for per-sender trust check
-                    let sender_domain = self
-                        .header_for(message_id)
-                        .and_then(|header| header.from_domain().map(str::to_owned));
-                    let trusted = sender_domain
-                        .as_deref()
-                        .is_some_and(|domain| self.sender_domain_allowed(message_id, domain));
-                    let allow_remote = self.app.config().ui.remote_content_enabled
-                        || self.state().remote_allowed == Some(message_id)
-                        || trusted;
-                    let images = self.inline_images(message_id);
-                    let (document, nonce) =
-                        html::document_with_nonce(html_body, allow_remote, &images);
-                    // The find-in-message script is appended after
-                    // sanitizing, so it never runs message content.
-                    let document = inject_find_script(&document, &nonce);
-                    let _ = self.widgets.body_html.NavigateToString(&document);
-                    let _ = ui::set_visible(&self.widgets.body_html, true);
-                    // M4-D: report inline images whose `cid:` part is missing.
-                    let unresolved = mailin_core::cid::references(&document);
-                    if !unresolved.is_empty() {
-                        let _ = self.widgets.body_notice.SetText(&format!(
-                            "{} couldn't be loaded.",
-                            mailin_core::plural(unresolved.len(), "inline image", "inline images")
-                        ));
-                        let _ = ui::set_visible(&self.widgets.body_notice, true);
-                    }
-                    if !allow_remote && html::has_remote_content(html_body) {
-                        // Show/hide trust button based on whether we have a domain
-                        match sender_domain {
-                            Some(domain) => {
-                                let _ = ui::set_button_label(
-                                    &self.widgets.remote_trust,
-                                    &format!("Always allow @{domain}"),
-                                );
-                                let _ = ui::set_visible(&self.widgets.remote_trust, true);
-                            }
-                            None => {
-                                let _ = ui::set_visible(&self.widgets.remote_trust, false);
-                            }
-                        }
-                        let _ = ui::set_visible(&self.widgets.remote_panel, true);
-                    }
-                } else if has_text {
-                    let _ = self
-                        .widgets
-                        .body_text
-                        .SetText(text.as_deref().unwrap_or_default());
-                    let _ = ui::set_visible(&self.widgets.body_plain, true);
-                } else if has_html {
-                    let _ = self.widgets.body_text.SetText(
-                        "This message only provides an HTML body. Use the HTML button to show it.",
-                    );
-                    let _ = ui::set_visible(&self.widgets.body_plain, true);
-                } else {
-                    let _ = self
-                        .widgets
-                        .body_text
-                        .SetText("This message has no readable body.");
-                    let _ = ui::set_visible(&self.widgets.body_plain, true);
-                }
-            }
-            None => {
-                let fetched = self
-                    .app
-                    .mailin
-                    .message(message_id)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|message| message.body_fetched);
-                if fetched {
-                    let _ = self
-                        .widgets
-                        .body_text
-                        .SetText("This message has no readable body.");
-                } else {
-                    let _ = self.widgets.body_text.SetText("Loading message…");
-                    self.app.engine.fetch_body(message_id);
-                }
-                let _ = ui::set_visible(&self.widgets.body_plain, true);
-            }
-        }
-    }
-
-    /// Decrypt or verify the selected message and show the unwrapped body.
-    fn decrypt_pgp_body(self: &Rc<Self>, message_id: MessageId) {
-        let html_mode = self.html_mode.load(Ordering::Relaxed);
-        let _ = ui::set_enabled(&self.widgets.pgp_action, false);
-        match self.app.mailin.decrypted_body(message_id) {
-            Ok((text, html, status)) => {
-                self.pgp_shown.store(true, Ordering::Relaxed);
-                let _ = self
-                    .widgets
-                    .pgp_status
-                    .SetText(&format!("OpenPGP signature: {}", signature_label(status)));
-                let _ = ui::set_visible(&self.widgets.pgp_action, false);
-
-                let has_text = text.as_deref().is_some_and(|text| !text.trim().is_empty());
-                let has_html = html.as_deref().is_some_and(|html| !html.trim().is_empty());
-                let want_html = has_html && html_mode;
-                let _ = ui::set_enabled(&self.widgets.html_button, has_html);
-                let _ = ui::set_button_label(
-                    &self.widgets.html_button,
-                    if want_html {
-                        "Show plain text"
-                    } else {
-                        "Show HTML"
-                    },
-                );
-
-                if want_html {
-                    let html_body = html.as_deref().unwrap_or_default();
-                    let document = html::document(html_body, false, &[]);
-                    let _ = self.widgets.body_html.NavigateToString(&document);
-                    let _ = ui::set_visible(&self.widgets.body_html, true);
-                } else if has_text {
-                    let _ = self
-                        .widgets
-                        .body_text
-                        .SetText(text.as_deref().unwrap_or_default());
-                    let _ = ui::set_visible(&self.widgets.body_plain, true);
-                } else if has_html {
-                    let _ = self.widgets.body_text.SetText(
-                        "This message only provides an HTML body. Use the HTML button to show it.",
-                    );
-                    let _ = ui::set_visible(&self.widgets.body_plain, true);
-                } else {
-                    let _ = self
-                        .widgets
-                        .body_text
-                        .SetText("The decrypted message has no readable body.");
-                    let _ = ui::set_visible(&self.widgets.body_plain, true);
-                }
-            }
-            Err(error) => {
-                let _ = self
-                    .widgets
-                    .pgp_status
-                    .SetText(&format!("Could not open the message: {error}"));
-                let _ = ui::set_enabled(&self.widgets.pgp_action, true);
-            }
-        }
-    }
-
-    /// `cid:` images from inline attachment data, ready for the HTML viewer.
-    fn inline_images(&self, message_id: MessageId) -> Vec<(String, String)> {
-        let attachments = self
-            .app
-            .mailin
-            .list_attachments(message_id)
-            .unwrap_or_default();
-        attachments
-            .into_iter()
-            .filter(|attachment| attachment.is_inline)
-            .filter_map(|attachment| {
-                let content_id = attachment.content_id?;
-                let data = self
-                    .app
-                    .mailin
-                    .attachment(message_id, &attachment.part_id)
-                    .ok()
-                    .flatten()?
-                    .data?;
-                Some((content_id, html::data_url(&attachment.mime_type, &data)))
-            })
-            .collect()
-    }
-
-    fn render_attachments(self: &Rc<Self>, message_id: MessageId) {
-        self.attachment_events.replace();
-        let _ = ui::clear(&self.widgets.attachments_panel);
-        let attachments = self
-            .app
-            .mailin
-            .list_attachments(message_id)
-            .unwrap_or_default();
-        let visible: Vec<_> = attachments
-            .into_iter()
-            .filter(|attachment| !attachment.is_inline)
-            .collect();
-
-        // "Download all" button when multiple attachments
-        if visible.len() > 1
-            && let Ok(download_all_row) = ui::stack(Orientation::Horizontal, 8.0)
-        {
-            let build_download_all = || -> anyhow::Result<()> {
-                ui::margin_all(&download_all_row, 4.0)?;
-                let download_all = ui::button(
-                    "Download all",
-                    Some("Download all"),
-                    Some("Download all attachments"),
-                )?;
-                let this = Rc::clone(self);
-                let mid = message_id;
-                let visible_clone = visible.clone();
-                let revoker = ui::on_click(&download_all, move || {
-                    // One folder for the whole batch, like the GTK client:
-                    // a dialog per attachment would be a wall of dialogs.
-                    let Some(dir) = platform::pick_folder("Save attachments to…") else {
-                        return;
-                    };
-                    this.download_all_to(mid, &visible_clone, dir);
-                })?;
-                self.attachment_events.keep(revoker);
-                ui::append(&download_all_row, &download_all)?;
-                let _ = ui::append(&self.widgets.attachments_panel, &download_all_row);
-                Ok(())
-            };
-            if let Err(error) = build_download_all() {
-                tracing::warn!(%error, "could not build the download-all attachment row");
-            }
-        }
-
-        for attachment in &visible {
-            if let Ok(row) = self.attachment_row(message_id, attachment.clone()) {
-                let _ = ui::append(&self.widgets.attachments_panel, &row);
-            }
-        }
-        let _ = ui::set_visible(&self.widgets.attachments_panel, !visible.is_empty());
-    }
-
-    fn attachment_row(
-        self: &Rc<Self>,
-        message_id: MessageId,
-        attachment: AttachmentMeta,
-    ) -> Result<Grid> {
-        let is_image = attachment.mime_type.starts_with("image/");
-        let is_pdf = attachment.mime_type == "application/pdf";
-        let is_large = attachment.size.map(|s| s > 40_000_000).unwrap_or(false);
-
-        let row = ui::grid_row(&[
-            (GridUnitType::Auto, 0.0),
-            (GridUnitType::Star, 1.0),
-            (GridUnitType::Auto, 0.0),
-            (GridUnitType::Auto, 0.0),
-            (GridUnitType::Auto, 0.0),
-        ])?;
-        ui::margin_all(&row, 4.0)?;
-
-        // Preview for images and PDFs
-        if (is_image || is_pdf)
-            && let Ok(preview) = self.attachment_preview(message_id, attachment.clone())
-        {
-            ui::append(&row, &preview)?;
-        }
-
-        let name = ui::text(&attachment.display_name())?;
-        ui::set_column(&name, 1)?;
-        ui::append(&row, &name)?;
-
-        if let Some(size) = attachment.size {
-            let size_text = format::file_size(size);
-            let size_block = ui::text(&size_text)?;
-            if is_large {
-                let _ = size_block
-                    .SetForeground(&ui::solid_brush(design_tokens::Colors::default().error)?);
-            }
-            ui::set_column(&size_block, 2)?;
-            ui::append(&row, &size_block)?;
-        }
-
-        if is_large {
-            let warning = ui::text("⚠ Large file")?;
-            let _ =
-                warning.SetForeground(&ui::solid_brush(design_tokens::Colors::default().error)?);
-            ui::set_column(&warning, 3)?;
-            ui::append(&row, &warning)?;
-        }
-
-        let save = ui::button(
-            "Save",
-            Some(&format!("Save {}", attachment.display_name())),
-            Some(&format!("Save attachment {}", attachment.display_name())),
-        )?;
-        let this = Rc::clone(self);
-        let attachment = attachment.clone();
-        let revoker = ui::on_click(&save, move || {
-            this.save_attachment(message_id, attachment.clone())
-        })?;
-        self.attachment_events.keep(revoker);
-        ui::set_column(&save, 4)?;
-        ui::append(&row, &save)?;
-        Ok(row)
-    }
-
-    fn attachment_preview(
-        self: &Rc<Self>,
-        message_id: MessageId,
-        attachment: AttachmentMeta,
-    ) -> Result<StackPanel> {
-        let container = ui::stack(Orientation::Vertical, 2.0)?;
-        ui::min_width(&container, 60.0)?;
-        ui::min_height(&container, 60.0)?;
-
-        let is_image = attachment.mime_type.starts_with("image/");
-        let is_pdf = attachment.mime_type == "application/pdf";
-
-        if is_image {
-            // Image preview - show thumbnail
-            if let Ok(Some(data)) = self.app.mailin.attachment(message_id, &attachment.part_id)
-                && let Some(bytes) = data.data
-                && let Ok(bitmap) = Self::bytes_to_bitmap(&bytes)
-            {
-                let image =
-                    mailin_winui_sys::activate::<mailin_winui_sys::Image, mailin_winui_sys::Image>(
-                    )?;
-                image.SetSource(&bitmap)?;
-                image.SetStretch(mailin_winui_sys::Stretch::Uniform)?;
-                // `MaxWidth`/`MaxHeight` live on `IFrameworkElement`,
-                // one interface up from the image's primary interface.
-                if let Ok(element) = image.cast::<IFrameworkElement>() {
-                    element.SetMaxWidth(80.0)?;
-                    element.SetMaxHeight(80.0)?;
-                }
-                ui::append(&container, &image)?;
-            }
-        } else if is_pdf {
-            // PDF preview - show icon with page count
-            let pdf_icon = ui::text("📄")?;
-            pdf_icon.SetFontSize(32.0)?;
-            ui::append(&container, &pdf_icon)?;
-            let pdf_label = ui::text("PDF")?;
-            pdf_label.SetFontSize(10.0)?;
-            ui::append(&container, &pdf_label)?;
-        }
-
-        Ok(container)
-    }
-
-    fn bytes_to_bitmap(bytes: &[u8]) -> Result<mailin_winui_sys::BitmapImage> {
-        use mailin_winui_sys::{
-            BitmapImage, IBitmapSource, IOutputStream, InMemoryRandomAccessStream,
-        };
-        use windows_core::Interface;
-
-        // The image bytes go straight into an in-memory stream: the write
-        // side of `IRandomAccessStream` is `IOutputStream`.
-        let stream =
-            mailin_winui_sys::activate::<InMemoryRandomAccessStream, InMemoryRandomAccessStream>()?;
-        let output: IOutputStream = stream.cast()?;
-        // `IOutputStream` only offers asynchronous writes; `DataWriter` is
-        // the synchronous writer on top of it.
-        let writer = mailin_winui_sys::DataWriter::CreateDataWriter(&output)?;
-        writer.WriteBytes(bytes)?;
-        // Detaching flushes the bytes into the underlying stream.
-        let _ = writer.DetachStream()?;
-        stream.Seek(0)?;
-
-        let bitmap = mailin_winui_sys::activate::<BitmapImage, BitmapImage>()?;
-        let source: IBitmapSource = bitmap.cast()?;
-        source.SetSource(&stream)?;
-        Ok(bitmap)
-    }
-
-    fn save_attachment(self: &Rc<Self>, message_id: MessageId, attachment: AttachmentMeta) {
-        let result = self.app.mailin.attachment(message_id, &attachment.part_id);
-        match result {
-            Ok(Some(data)) => match data.data {
-                Some(bytes) => self.write_attachment(&attachment, bytes),
-                None => self.request_attachment(message_id, attachment),
-            },
-            Ok(None) => self.request_attachment(message_id, attachment),
-            Err(error) => {
-                self.show_error(&format!("Could not read the attachment: {error}"));
-            }
-        }
-    }
-
-    fn request_attachment(&self, message_id: MessageId, attachment: AttachmentMeta) {
-        self.state().pending_attachments.push(PendingAttachment {
-            message_id,
-            attachment,
-            target_dir: None,
-        });
-        self.app.engine.refresh_body(message_id);
-        self.show_banner("Downloading attachment…");
-    }
-
-    /// Queue an attachment whose bytes are not cached yet for a folder
-    /// chosen by the user (the "Download all" flow).
-    fn request_attachment_to(
-        &self,
-        message_id: MessageId,
-        attachment: AttachmentMeta,
-        dir: std::path::PathBuf,
-    ) {
-        self.state().pending_attachments.push(PendingAttachment {
-            message_id,
-            attachment,
-            target_dir: Some(dir),
-        });
-        self.app.engine.refresh_body(message_id);
-    }
-
-    fn resolve_pending_attachment(&self, message_id: MessageId) {
-        // Every queued attachment of this message is written now; a batch
-        // download queues one entry per attachment.
-        let pending = {
-            let mut state = self.state();
-            let mut resolved = Vec::new();
-            let mut rest = Vec::new();
-            for entry in state.pending_attachments.drain(..) {
-                if entry.message_id == message_id {
-                    resolved.push(entry);
-                } else {
-                    rest.push(entry);
-                }
-            }
-            state.pending_attachments = rest;
-            resolved
-        };
-        for pending in pending {
-            match self
-                .app
-                .mailin
-                .attachment(message_id, &pending.attachment.part_id)
-                .ok()
-                .flatten()
-                .and_then(|data| data.data)
-            {
-                Some(bytes) => match pending.target_dir {
-                    Some(dir) => self.write_attachment_to(&pending.attachment, bytes, &dir),
-                    None => self.write_attachment(&pending.attachment, bytes),
-                },
-                None => {
-                    self.show_error("Could not load the attachment; it may no longer be available.")
-                }
-            }
-        }
-    }
-
-    fn write_attachment(&self, attachment: &AttachmentMeta, bytes: Vec<u8>) {
-        let Some(path) = platform::save_file("Save attachment", &attachment.display_name()) else {
-            return;
-        };
-        match platform::save_attachment(&path, &bytes) {
-            Ok(()) => self.show_banner("Attachment saved"),
-            Err(message) => self.show_error(&message),
-        }
-    }
-
-    /// Write an attachment into a folder the user picked earlier.
-    fn write_attachment_to(
-        &self,
-        attachment: &AttachmentMeta,
-        bytes: Vec<u8>,
-        dir: &std::path::Path,
-    ) {
-        let path = dir.join(crate::platform::safe_file_name(&attachment.display_name()));
-        match platform::save_attachment(&path, &bytes) {
-            Ok(()) => self.show_banner(&format!(
-                "Saved {}",
-                crate::platform::safe_file_name(&attachment.display_name())
-            )),
-            Err(message) => self.show_error(&message),
-        }
-    }
-
-    /// Save every attachment of a message into one folder. Attachments whose
-    /// bytes are not cached yet are queued and written when they arrive;
-    /// the failures are reported together.
-    fn download_all_to(
-        self: &Rc<Self>,
-        message_id: MessageId,
-        attachments: &[AttachmentMeta],
-        dir: std::path::PathBuf,
-    ) {
-        let total = attachments.len();
-        let mut saved = 0usize;
-        let mut queued = 0usize;
-        let mut failures: Vec<String> = Vec::new();
-        for attachment in attachments {
-            let name = crate::platform::safe_file_name(&attachment.display_name());
-            match self.app.mailin.attachment(message_id, &attachment.part_id) {
-                Ok(Some(data)) => match data.data {
-                    Some(bytes) => match platform::save_attachment(&dir.join(&name), &bytes) {
-                        Ok(()) => saved += 1,
-                        Err(error) => failures.push(format!("{name}: {error}")),
-                    },
-                    None => {
-                        queued += 1;
-                        self.request_attachment_to(message_id, attachment.clone(), dir.clone());
-                    }
-                },
-                Ok(None) => {
-                    queued += 1;
-                    self.request_attachment_to(message_id, attachment.clone(), dir.clone());
-                }
-                Err(error) => failures.push(format!("{name}: {error}")),
-            }
-        }
-        let mut message = if queued > 0 {
-            format!("Saved {saved} of {total}; downloading {queued} more…")
-        } else if failures.is_empty() {
-            format!(
-                "Saved {}",
-                mailin_core::plural(saved, "attachment", "attachments")
-            )
-        } else {
-            format!(
-                "Saved {saved}, couldn't save {}",
-                mailin_core::plural(failures.len(), "attachment", "attachments")
-            )
-        };
-        if let Some(first) = failures.first() {
-            message.push_str(&format!(" ({first})"));
-        }
-        self.show_banner(&message);
-    }
-
-    fn update_actions(&self, message: &MessageHeader) {
-        let seen = message.is_seen();
-        let flagged = message.is_flagged();
-        let _ = ui::set_button_label(
-            &self.widgets.read_button,
-            if seen { "Mark unread" } else { "Mark read" },
-        );
-        let _ = ui::set_button_label(
-            &self.widgets.flag_button,
-            if flagged { "Unstar" } else { "Star" },
-        );
-    }
-
-    fn show_reader_empty(&self) {
-        let _ = ui::set_visible(&self.widgets.reader_empty, true);
-        let _ = ui::set_visible(&self.widgets.reader_content, false);
-        self.reader_open.set(false);
-        self.apply_pane_layout();
-    }
-
-    /// Re-apply the single-pane/three-pane layout after a selection or resize.
-    fn apply_pane_layout(&self) {
-        let widgets = &self.widgets;
-        let width = self.window_width.get();
-        let _ = apply_pane_columns(
-            width < BREAKPOINT_MOBILE,
-            width < BREAKPOINT_TABLET,
-            self.reader_open.get(),
-            self.sidebar_open.get(),
-            &widgets.sidebar_pane,
-            &widgets.list_pane,
-            &widgets.reader_host,
-            &widgets.sidebar_column,
-            &widgets.list_column,
-            &widgets.reader_column,
-            &widgets.back_button,
-        );
-    }
-
-    /// Leaving the single-pane reader returns to the message list.
-    fn close_reader(self: &Rc<Self>) {
-        {
-            let mut state = self.state();
-            state.selection.message = None;
-        }
-        self.show_reader_empty();
-    }
-
-    fn selected_message(&self) -> Option<MessageHeader> {
-        let id = self.state().selection.message?;
-        self.app.mailin.message(id).ok().flatten()
-    }
-
-    fn toggle_seen(&self) {
-        let Some(message) = self.selected_message() else {
-            // A7: tell the user why nothing happened instead of a silent no-op.
-            self.show_banner("Select a message first.");
-            return;
-        };
-        if message.is_seen() {
-            self.app
-                .engine
-                .set_flags(message.id, Vec::new(), vec!["\\Seen".to_owned()]);
-        } else {
-            self.app
-                .engine
-                .set_flags(message.id, vec!["\\Seen".to_owned()], Vec::new());
-        }
-    }
-
-    fn toggle_flagged(&self) {
-        let Some(message) = self.selected_message() else {
-            // A7: tell the user why nothing happened instead of a silent no-op.
-            self.show_banner("Select a message first.");
-            return;
-        };
-        if message.is_flagged() {
-            self.app
-                .engine
-                .set_flags(message.id, Vec::new(), vec!["\\Flagged".to_owned()]);
-        } else {
-            self.app
-                .engine
-                .set_flags(message.id, vec!["\\Flagged".to_owned()], Vec::new());
-        }
-    }
-
-    fn archive_selected(&self) {
-        let Some(message) = self.selected_message() else {
-            // A7: tell the user why nothing happened instead of a silent no-op.
-            self.show_banner("Select a message first.");
-            return;
-        };
-        let ids = vec![message.id];
-        let pairs = self.undo_pairs(&ids);
-        self.app.engine.archive_messages(&ids);
-        self.show_undo_banner("Archived 1 message", pairs);
-    }
-
-    fn delete_selected(self: &Rc<Self>) {
-        let Some(message) = self.selected_message() else {
-            // A7: tell the user why nothing happened instead of a silent no-op.
-            self.show_banner("Select a message first.");
-            return;
-        };
-        let ids = vec![message.id];
-        if self.current_folder_is_trash() {
-            let this = Rc::clone(self);
-            self.confirm_destructive(
-                "Delete this message permanently?",
-                Self::PERMANENT_DELETE_DETAIL,
-                "Delete",
-                move || {
-                    this.app.engine.permanently_delete_messages(&ids);
-                    this.show_banner("Deleting permanently…");
-                },
-            );
-            return;
-        }
-        let pairs = self.undo_pairs(&ids);
-        self.app.engine.delete_messages(&ids);
-        self.show_undo_banner("Moved 1 message to Trash", pairs);
-    }
-
-    fn mark_selected_junk(&self, junk: bool) {
-        let Some(message) = self.selected_message() else {
-            // A7: tell the user why nothing happened instead of a silent no-op.
-            self.show_banner("Select a message first.");
-            return;
-        };
-        let ids = vec![message.id];
-        let pairs = self.undo_pairs(&ids);
-        self.app.engine.mark_messages_junk(&ids, junk);
-        self.show_undo_banner(
-            if junk {
-                "Marked 1 message as Junk"
-            } else {
-                "Moved 1 message to Inbox"
-            },
-            pairs,
-        );
-    }
-
-    /// The ids an accelerator acts on: everything ticked, or the keyboard
-    /// cursor when nothing is ticked, or the open reader message.
-    fn action_ids(&self) -> Vec<MessageId> {
-        let state = self.state();
-        if !state.selected.is_empty() {
-            return state.selected.iter().copied().collect();
-        }
-        if let Some(focus) = state.focus {
-            return vec![focus];
-        }
-        state.selection.message.into_iter().collect()
-    }
-
-    /// Untick every row, leaving the keyboard cursor alone. Accelerator
-    /// actions call this after the engine acks the command; the row rebuild
-    /// that follows re-syncs the checkboxes anyway.
-    fn clear_tick(&self) {
-        {
-            let mut state = self.state();
-            state.selected.clear();
-        }
-        self.checkboxes.borrow_mut().clear();
-        self.checkboxes_by_id.borrow_mut().clear();
-        self.update_bulk_bar();
-    }
-
-    fn plural_messages(count: usize) -> String {
-        mailin_core::plural(count, "message", "messages")
-    }
-
-    fn archive_ids(&self, ids: &[MessageId]) {
-        if ids.is_empty() {
-            return;
-        }
-        let count = ids.len();
-        let pairs = self.undo_pairs(ids);
-        self.app.engine.archive_messages(ids);
-        let text = if count == 1 {
-            "Archived 1 message".to_owned()
-        } else {
-            format!("Archived {}", Self::plural_messages(count))
-        };
-        self.show_undo_banner(&text, pairs);
-        self.clear_tick();
-    }
-
-    fn delete_ids(self: &Rc<Self>, ids: &[MessageId]) {
-        if ids.is_empty() {
-            return;
-        }
-        let count = ids.len();
-        if self.current_folder_is_trash() {
-            let ids = ids.to_vec();
-            let this = Rc::clone(self);
-            self.confirm_destructive(
-                &format!("Delete {} permanently?", Self::plural_messages(count)),
-                Self::PERMANENT_DELETE_DETAIL,
-                "Delete",
-                move || {
-                    this.app.engine.permanently_delete_messages(&ids);
-                    this.show_banner(&format!(
-                        "Deleted {} permanently",
-                        MainWindow::plural_messages(count)
-                    ));
-                    this.clear_tick();
-                },
-            );
-            return;
-        }
-        let pairs = self.undo_pairs(ids);
-        self.app.engine.delete_messages(ids);
-        let text = if count == 1 {
-            "Moved 1 message to Trash".to_owned()
-        } else {
-            format!("Moved {} to Trash", Self::plural_messages(count))
-        };
-        self.show_undo_banner(&text, pairs);
-        self.clear_tick();
-    }
-
-    fn permanently_delete_ids(self: &Rc<Self>, ids: &[MessageId]) {
-        if ids.is_empty() {
-            return;
-        }
-        let ids = ids.to_vec();
-        let count = ids.len();
-        let this = Rc::clone(self);
-        self.confirm_destructive(
-            &format!("Delete {} permanently?", Self::plural_messages(count)),
-            Self::PERMANENT_DELETE_DETAIL,
-            "Delete",
-            move || {
-                this.app.engine.permanently_delete_messages(&ids);
-                this.show_banner(&format!(
-                    "Deleted {} permanently",
-                    MainWindow::plural_messages(count)
-                ));
-                this.clear_tick();
-            },
-        );
-    }
-
-    fn junk_ids(&self, ids: &[MessageId], junk: bool) {
-        if ids.is_empty() {
-            return;
-        }
-        let count = ids.len();
-        let pairs = self.undo_pairs(ids);
-        self.app.engine.mark_messages_junk(ids, junk);
-        let text = if junk {
-            if count == 1 {
-                "Marked 1 message as Junk".to_owned()
-            } else {
-                format!("Marked {} as Junk", Self::plural_messages(count))
-            }
-        } else if count == 1 {
-            "Moved 1 message to Inbox".to_owned()
-        } else {
-            format!("Moved {} to Inbox", Self::plural_messages(count))
-        };
-        self.show_undo_banner(&text, pairs);
-        self.clear_tick();
-    }
-
-    /// Run a quick action on a specific message (from hover/swipe).
-    fn run_quick_action(
-        self: &Rc<Self>,
-        action: mailin_core::config::QuickAction,
-        message_id: MessageId,
-    ) {
-        use mailin_core::config::QuickAction;
-        let ids = vec![message_id];
-        match action {
-            QuickAction::Archive => {
-                let pairs = self.undo_pairs(&ids);
-                self.app.engine.archive_messages(&ids);
-                self.show_undo_banner("Archived 1 message", pairs);
-            }
-            QuickAction::Delete => {
-                if self.current_folder_is_trash() {
-                    let this = Rc::clone(self);
-                    self.confirm_destructive(
-                        "Delete this message permanently?",
-                        Self::PERMANENT_DELETE_DETAIL,
-                        "Delete",
-                        move || {
-                            this.app.engine.permanently_delete_messages(&ids);
-                            this.show_banner("Deleting permanently…");
-                        },
-                    );
-                    return;
-                }
-                let pairs = self.undo_pairs(&ids);
-                self.app.engine.delete_messages(&ids);
-                self.show_undo_banner("Moved 1 message to Trash", pairs);
-            }
-            QuickAction::Junk => {
-                let pairs = self.undo_pairs(&ids);
-                self.app.engine.mark_messages_junk(&ids, true);
-                self.show_undo_banner("Marked 1 message as Junk", pairs);
-            }
-            QuickAction::Flag => {
-                self.app
-                    .engine
-                    .bulk_set_flags(&ids, vec!["\\Flagged".to_owned()], Vec::new());
-            }
-            QuickAction::Unflag => {
-                self.app
-                    .engine
-                    .bulk_set_flags(&ids, Vec::new(), vec!["\\Flagged".to_owned()]);
-            }
-            QuickAction::MarkRead => {
-                self.app
-                    .engine
-                    .bulk_set_flags(&ids, vec!["\\Seen".to_owned()], Vec::new());
-            }
-            QuickAction::MarkUnread => {
-                self.app
-                    .engine
-                    .bulk_set_flags(&ids, Vec::new(), vec!["\\Seen".to_owned()]);
-            }
-        }
-    }
-
-    /// Handle "Mark as read" action from a notification.
-    ///
-    /// `ids` are the message IDs the toast was about; when it is empty the
-    /// action falls back to the account's unread inbox messages.
-    fn notification_mark_read(&self, account_id: AccountId, ids: Vec<MessageId>) {
-        if ids.is_empty() {
-            // An empty id list means the toast arguments were truncated or
-            // malformed. Acting on "every unread message" instead would
-            // touch mail the user never saw in the notification.
-            tracing::warn!(%account_id, "the toast carried no message ids; nothing marked");
-            return;
-        }
-        self.app
-            .engine
-            .bulk_set_flags(&ids, vec!["\\Seen".to_owned()], Vec::new());
-        self.show_banner("Marked as read");
-    }
-
-    /// Handle "Archive" action from a notification.
-    fn notification_archive(&self, account_id: AccountId, ids: Vec<MessageId>) {
-        if ids.is_empty() {
-            // See `notification_mark_read`: an empty list never means "all".
-            tracing::warn!(%account_id, "the toast carried no message ids; nothing archived");
-            return;
-        }
-        self.app.engine.archive_messages(&ids);
-        self.show_banner("Archiving…");
-    }
-
-    /// Handle the "Open" action from a notification: bring the window
-    /// forward, switch to the account the toast was about and show the
-    /// newest message it mentioned.
-    fn notification_open(self: &Rc<Self>, account_id: AccountId, ids: Vec<MessageId>) {
-        let _ = self.widgets.window.Activate();
-        if self.state().selection.account != Some(account_id) {
-            self.select_account(account_id);
-        }
-        let Some(message_id) = ids.first().copied() else {
-            // Nothing specific to open: the inbox of the selected account is
-            // on screen.
-            return;
-        };
-        let Ok(Some(header)) = self.app.mailin.message(message_id) else {
-            self.show_error("Could not open the message");
-            return;
-        };
-        self.open_message(header);
-    }
-
-    // --------------------------------------------------------- bulk actions
-
-    /// Record or drop a row's tick and refresh the bulk bar.
-    ///
-    /// Called from the row checkbox handlers; the state lock is released
-    /// before the bar is updated because `update_bulk_bar` re-locks it.
-    fn set_selected(&self, id: MessageId, selected: bool) {
-        {
-            let mut state = self.state();
-            if selected {
-                state.selected.insert(id);
-            } else {
-                state.selected.remove(&id);
-            }
-        }
-        self.update_bulk_bar();
-    }
-
-    /// Show row checkboxes only in multi-select mode. Toggling the mode also
-    /// controls their tab stops, so the default list is not twice as long for
-    /// keyboard users.
-    fn apply_selection_mode(&self) {
-        let mode = self.selection_mode.get();
-        let _ = ui::set_button_label(
-            &self.widgets.select_button,
-            if mode { "Done" } else { "Select" },
-        );
-        let _ = ui::set_visible(&self.widgets.select_button, true);
-        for checkbox in self.checkboxes.borrow().iter() {
-            let _ = ui::set_visible(checkbox, mode);
-            if let Ok(element) = checkbox.cast::<IUIElement>() {
-                let _ = element.SetIsTabStop(mode);
-            }
-        }
-        self.update_bulk_bar();
-    }
-
-    fn toggle_selection_mode(self: &Rc<Self>) {
-        let mode = !self.selection_mode.get();
-        self.selection_mode.set(mode);
-        if !mode {
-            self.state().selected.clear();
-            for checkbox in self.checkboxes.borrow().iter() {
-                if let Ok(toggle) = checkbox.cast::<IToggleButton>() {
-                    let _ = toggle.SetIsChecked(Some(false));
-                }
-            }
-        }
-        self.apply_selection_mode();
-    }
-
-    /// Show or hide the bulk action bar for the current selection.
-    fn update_bulk_bar(&self) {
-        let count = self.state().selected.len();
-        let _ = self
-            .widgets
-            .bulk_count
-            .SetText(&format!("{count} selected"));
-        let visible = count > 0 || self.selection_mode.get();
-        let _ = ui::set_visible(&self.widgets.bulk_bar, visible);
-        if !visible {
-            // Park the dropdown on its placeholder so the next selection
-            // starts from a clean slate. Re-entry sees index 0 and returns.
-            ui::select_index(&self.widgets.bulk_actions, 0);
-        }
-    }
-
-    /// The ids of the ticked rows, in list order.
-    fn selected_ids(&self) -> Vec<MessageId> {
-        let state = self.state();
-        state
-            .messages
-            .iter()
-            .filter(|message| state.selected.contains(&message.id))
-            .map(|message| message.id)
-            .collect()
-    }
-
-    fn bulk_mark_seen(&self, seen: bool) {
-        let ids = self.selected_ids();
-        if ids.is_empty() {
-            return;
-        }
-        if seen {
-            self.app
-                .engine
-                .bulk_set_flags(&ids, vec!["\\Seen".to_owned()], Vec::new());
-        } else {
-            self.app
-                .engine
-                .bulk_set_flags(&ids, Vec::new(), vec!["\\Seen".to_owned()]);
-        }
-    }
-
-    fn bulk_mark_flagged(&self, flagged: bool) {
-        let ids = self.selected_ids();
-        if ids.is_empty() {
-            return;
-        }
-        if flagged {
-            self.app
-                .engine
-                .bulk_set_flags(&ids, vec!["\\Flagged".to_owned()], Vec::new());
-        } else {
-            self.app
-                .engine
-                .bulk_set_flags(&ids, Vec::new(), vec!["\\Flagged".to_owned()]);
-        }
-    }
-
-    fn bulk_archive(&self) {
-        let ids = self.selected_ids();
-        if ids.is_empty() {
-            return;
-        }
-        let count = ids.len();
-        let pairs = self.undo_pairs(&ids);
-        self.app.engine.archive_messages(&ids);
-        self.show_undo_banner(
-            &format!(
-                "Archived {}",
-                mailin_core::plural(count, "message", "messages")
-            ),
-            pairs,
-        );
-        self.clear_bulk_selection();
-    }
-
-    fn bulk_delete(self: &Rc<Self>) {
-        let ids = self.selected_ids();
-        if ids.is_empty() {
-            return;
-        }
-        let count = ids.len();
-        if self.current_folder_is_trash() {
-            let this = Rc::clone(self);
-            self.confirm_destructive(
-                &format!("Delete {} permanently?", Self::plural_messages(count)),
-                Self::PERMANENT_DELETE_DETAIL,
-                "Delete",
-                move || {
-                    this.app.engine.permanently_delete_messages(&ids);
-                    this.show_banner(&format!(
-                        "Deleted {} permanently",
-                        MainWindow::plural_messages(count)
-                    ));
-                    this.clear_bulk_selection();
-                },
-            );
-            return;
-        }
-        let pairs = self.undo_pairs(&ids);
-        self.app.engine.delete_messages(&ids);
-        self.show_undo_banner(
-            &format!(
-                "Moved {} to Trash",
-                mailin_core::plural(count, "message", "messages")
-            ),
-            pairs,
-        );
-        self.clear_bulk_selection();
-    }
-
-    /// Ask for a destination folder and move the given messages there.
-    fn move_ids(self: &Rc<Self>, ids: Vec<MessageId>) {
-        if ids.is_empty() {
-            return;
-        }
-        let folders = self.state().folders.clone();
-        let exclude = self.state().selection.folder;
-        let xaml_root = match ui::window_xaml_root(&self.widgets.window) {
-            Ok(root) => root,
-            Err(error) => {
-                tracing::error!(%error, "could not get the window's XAML root");
-                return;
-            }
-        };
-        let app = Arc::clone(&self.app);
-        let this = Rc::downgrade(self);
-        let ids_clone = ids.clone();
-        let picked = move |target: FolderId| {
-            app.engine.move_messages(&ids, target);
-            if let Some(this) = this.upgrade() {
-                let count = ids_clone.len();
-                let pairs = this.undo_pairs(&ids_clone);
-                this.show_undo_banner(
-                    &format!(
-                        "Moved {}",
-                        mailin_core::plural(count, "message", "messages")
-                    ),
-                    pairs,
-                );
-                this.clear_bulk_selection();
-            }
-        };
-        if let Err(error) = move_dialog::show(&xaml_root, &self.events, &folders, exclude, picked) {
-            self.show_error(&format!("Could not open the folder picker: {error:#}"));
-        }
-    }
-
-    /// Ask for a destination folder and move every ticked row there.
-    fn bulk_move(self: &Rc<Self>) {
-        let ids = self.selected_ids();
-        self.move_ids(ids);
-    }
-
-    /// Move a message to a folder without showing the undo banner (used for undo).
-    /// Dispatch the action chosen in the bulk bar's dropdown.
-    ///
-    /// The dropdown is parked on its placeholder first; that fires
-    /// `SelectionChanged` again, but the re-entrant call reads index 0 and
-    /// returns immediately.
-    fn run_bulk_action(self: &Rc<Self>) {
-        let index = ui::selected_index(&self.widgets.bulk_actions);
-        if index == 0 {
-            return;
-        }
-        ui::select_index(&self.widgets.bulk_actions, 0);
-        match index {
-            1 => self.bulk_mark_seen(true),
-            2 => self.bulk_mark_seen(false),
-            3 => self.bulk_mark_flagged(true),
-            4 => self.bulk_mark_flagged(false),
-            5 => self.bulk_move(),
-            6 => self.bulk_archive(),
-            7 => self.bulk_delete(),
-            8 => self.clear_bulk_selection(),
-            _ => {}
-        }
-    }
-
-    /// Tick every row currently in the list (Ctrl+A).
-    fn select_all(&self) {
-        let ids: BTreeSet<MessageId> = {
-            let state = self.state();
-            // The outbox pane shows entries, not messages; its stale message
-            // list must not be ticked.
-            if state.show_outbox {
-                return;
-            }
-            state.messages.iter().map(|message| message.id).collect()
-        };
-        self.state().selected = ids;
-        let checkboxes = self.checkboxes.borrow().clone();
-        for checkbox in &checkboxes {
-            if let Ok(toggle) = checkbox.cast::<IToggleButton>() {
-                let _ = toggle.SetIsChecked(Some(true));
-            }
-        }
-        self.update_bulk_bar();
-    }
-
-    /// Untick every row while keeping the rows themselves on screen
-    /// (Escape, "Clear selection", and after archive/delete/move).
-    fn clear_bulk_selection(&self) {
-        self.state().selected.clear();
-        let checkboxes = self.checkboxes.borrow().clone();
-        for checkbox in &checkboxes {
-            if let Ok(toggle) = checkbox.cast::<IToggleButton>() {
-                let _ = toggle.SetIsChecked(Some(false));
-            }
-        }
-        self.update_bulk_bar();
-    }
-
-    /// Forget the selection entirely, including the checkbox widgets; used
-    /// when the list is replaced or the view switches to the outbox.
-    fn reset_bulk_selection(&self) {
-        // Drop any message-row bookkeeping the rows being torn down own:
-        // the keyboard cursor, the focus visuals and the quick-action bars.
-        {
-            let mut state = self.state();
-            state.selected.clear();
-            state.focus = None;
-        }
-        self.checkboxes.borrow_mut().clear();
-        self.checkboxes_by_id.borrow_mut().clear();
-        self.rows_by_id.borrow_mut().clear();
-        self.actions_by_id.borrow_mut().clear();
-        self.update_bulk_bar();
-    }
-
-    /// The visible-list index of the keyboard cursor. Falls back to the
-    /// last ticked row when the cursor has never been set, matching the
-    /// behavior of the old ticked-set-driven navigation.
-    fn focused_index(state: &State) -> Option<usize> {
-        state
-            .focus
-            .and_then(|id| state.messages.iter().position(|m| m.id == id))
-            .or_else(|| {
-                state
-                    .selected
-                    .iter()
-                    .last()
-                    .and_then(|id| state.messages.iter().position(|m| m.id == *id))
-            })
-    }
-
-    /// Move the keyboard cursor to the previous (Up) or next (Down) visible
-    /// row. Moving the cursor does not tick anything.
-    fn move_focus(&self, delta: i64) {
-        let target = {
-            let state = self.state();
-            if state.show_outbox {
-                return;
-            }
-            let len = state.messages.len();
-            if len == 0 {
-                return;
-            }
-            match Self::focused_index(&state) {
-                None => 0,
-                Some(index) => {
-                    let moved = index as i64 + delta;
-                    moved.clamp(0, len as i64 - 1) as usize
-                }
-            }
-        };
-        if let Some(id) = self.state().messages.get(target).map(|message| message.id) {
-            self.set_focus(Some(id));
-        }
-    }
-
-    /// Move the cursor to the previous message (Up arrow).
-    fn select_previous_message(&self) {
-        self.move_focus(-1);
-    }
-
-    /// Move the cursor to the next message (Down arrow).
-    fn select_next_message(&self) {
-        self.move_focus(1);
-    }
-
-    /// Toggle selection of the currently focused message (Space).
-    fn toggle_current_selection(&self) {
-        // Resolve the cursor row first and drop the state guard before the
-        // mutation below: update_bulk_bar() locks `state` again, which would
-        // deadlock if the guard were still held.
-        let target = {
-            let state = self.state();
-            if state.show_outbox || state.messages.is_empty() {
-                return;
-            }
-            let id = match state
-                .focus
-                .or_else(|| state.messages.first().map(|message| message.id))
-            {
-                Some(id) => id,
-                None => return,
-            };
-            match state.messages.iter().position(|message| message.id == id) {
-                Some(index) => (index, id, state.selected.contains(&id)),
-                None => return,
-            }
-        };
-        let (index, id, selected_before) = target;
-        {
-            let mut state = self.state();
-            if selected_before {
-                state.selected.remove(&id);
-            } else {
-                state.selected.insert(id);
-            }
-        }
-        self.set_focus(Some(id));
-        // Release the borrow before touching the control: `SetIsChecked`
-        // raises an event that can rebuild the rows.
-        let checkbox = {
-            let checkboxes = self.checkboxes.borrow();
-            checkboxes.get(index).cloned()
-        };
-        if let Some(checkbox) = checkbox
-            && let Ok(toggle) = checkbox.cast::<IToggleButton>()
-        {
-            let _ = toggle.SetIsChecked(Some(!selected_before));
-        }
-        self.update_bulk_bar();
-    }
-
-    /// Open the currently focused message (Enter). Falls back to the
-    /// ticked row when the cursor has never been set.
-    fn open_selected_message(self: &Rc<Self>) {
-        // Copy the target message out and drop the state guard first:
-        // open_message() locks `state` again, which would deadlock here.
-        let target = {
-            let state = self.state();
-            if state.show_outbox {
-                None
-            } else {
-                state
-                    .focus
-                    .or_else(|| state.selected.iter().next().copied())
-                    .and_then(|msg_id| state.messages.iter().find(|m| m.id == msg_id).cloned())
-            }
-        };
-        if let Some(message) = target {
-            self.open_message(message);
-        }
-    }
-
-    // --------------------------------------------------------------- compose
-
-    fn compose_reply(self: &Rc<Self>, all: bool) {
-        let Some(message) = self.selected_message() else {
-            // A7: tell the user why nothing happened instead of a silent no-op.
-            self.show_banner("Select a message first.");
-            return;
-        };
-        let Some(account_id) = self.state().selection.account else {
-            self.show_banner("Select an account first.");
-            return;
-        };
-        let Some(account) = self.app.mailin.account(&account_id).ok().flatten() else {
-            self.show_error("The selected account is no longer available.");
-            return;
-        };
-        let body = self
-            .app
-            .mailin
-            .message_body(message.id)
-            .ok()
-            .flatten()
-            .and_then(|(text, _)| text)
-            .filter(|text| !text.trim().is_empty())
-            .or_else(|| message.snippet.clone());
-        let draft = if all {
-            compose::reply_all(&account, &message, body.as_deref())
-        } else {
-            compose::reply(&account, &message, body.as_deref())
-        };
-        self.open_compose(draft);
-    }
-
-    fn compose_forward(self: &Rc<Self>) {
-        let Some(message) = self.selected_message() else {
-            // A7: tell the user why nothing happened instead of a silent no-op.
-            self.show_banner("Select a message first.");
-            return;
-        };
-        let Some(account_id) = self.state().selection.account else {
-            self.show_banner("Select an account first.");
-            return;
-        };
-        let Some(account) = self.app.mailin.account(&account_id).ok().flatten() else {
-            self.show_error("The selected account is no longer available.");
-            return;
-        };
-        let body = self
-            .app
-            .mailin
-            .message_body(message.id)
-            .ok()
-            .flatten()
-            .and_then(|(text, _)| text)
-            .or_else(|| message.snippet.clone());
-        let draft = compose::forward(&account, &message, body.as_deref());
-        self.open_compose(draft);
-    }
-
-    /// Draft for a brand-new message: an empty body that already carries the
-    /// selected account's signature, so the caret starts above it.
-    fn new_draft(&self) -> OutgoingMessage {
-        // Copy the account id out of the state first: the store read must not
-        // run while the state is locked.
-        let account_id = self.state().selection.account;
-        let signature = account_id
-            .and_then(|account_id| self.app.mailin.account(&account_id).ok().flatten())
-            .map(|account| mailin_core::compose::signature_block(&account.signature))
-            .unwrap_or_default();
-        OutgoingMessage {
-            body: signature,
-            ..OutgoingMessage::default()
-        }
-    }
-
-    fn open_compose(self: &Rc<Self>, draft: OutgoingMessage) {
-        self.open_compose_checked(draft);
-    }
-
-    /// Open the composer and report whether it opened. Callers that move a
-    /// message (the outbox "Edit" action) need the answer: the queued entry
-    /// must only be cancelled once the draft is on screen.
-    fn open_compose_checked(self: &Rc<Self>, draft: OutgoingMessage) -> bool {
-        let Some(account_id) = self.state().selection.account else {
-            self.show_banner("Add an account before composing mail");
-            return false;
-        };
-        let this = Rc::clone(self);
-        match compose::present(Arc::clone(&self.app), account_id, draft, move || {
-            // Show a real toast so the user sees confirmation even if the
-            // main window is behind other windows.
-            this.show_simple_toast("Mailin", "Message queued in the outbox");
-        }) {
-            Ok(_) => true,
-            Err(error) => {
-                self.show_error(&format!("Could not open the composer: {error:#}"));
-                false
-            }
-        }
-    }
-
-    // M3b-3: the plain reply action (not reply-all) for the Ctrl+R accelerator.
-    fn open_reply(self: &Rc<Self>) {
-        self.compose_reply(false);
-    }
-
-    // Folder management actions (for context menu)
-    fn new_folder_action(self: &Rc<Self>) {
-        let Some(account_id) = self.state().selection.account else {
-            return;
-        };
-        let this = Rc::clone(self);
-        let xaml_root = match ui::window_xaml_root(&self.widgets.window) {
-            Ok(root) => root,
-            Err(error) => {
-                self.show_error(&format!("Could not get window root: {error:#}"));
-                return;
-            }
-        };
-        // Use a simple text input dialog for folder name
-        let Some(dialog) = self.require(mailin_winui_sys::ContentDialog::new(), "create dialog")
-        else {
-            return;
-        };
-        let Some(title) = self.require(ui::text("New Folder"), "build dialog text") else {
-            return;
-        };
-        let _ = dialog.SetTitle(&title);
-        let Some(panel) = self.require(
-            ui::stack_sm(mailin_winui_sys::Orientation::Vertical),
-            "lay out dialog",
-        ) else {
-            return;
-        };
-        ui::margin_lg(&panel).unwrap_or_else(|error| {
-            self.show_error(&format!("Could not lay out dialog: {error}"));
-        });
-        let Some(input) = self.require(
-            ui::text_box("Folder name", Some("Folder name")),
-            "create text box",
-        ) else {
-            return;
-        };
-        ui::append(&panel, &input).unwrap_or_else(|error| {
-            self.show_error(&format!("Could not lay out dialog: {error}"));
-        });
-        let _ = ui::set_content(&dialog, &panel);
-        let _ = dialog.SetPrimaryButtonText("Create");
-        let _ = dialog.SetCloseButtonText("Cancel");
-        let this_clone = this.clone();
-        let _ = dialog.PrimaryButtonClick(move |_, _| {
-            let name = ui::text_value(&input).trim().to_string();
-            if !name.is_empty() {
-                this_clone.app.engine.create_folder(
-                    account_id,
-                    name,
-                    "/".to_owned(),
-                    FolderRole::Other,
-                );
-                this_clone.refresh_folders();
-            }
-        });
-        let _ = ui::set_xaml_root(&dialog, &xaml_root);
-        let _ = dialog.ShowAsync();
-    }
-
-    fn rename_folder_action(self: &Rc<Self>, folder_id_str: &str) {
-        let Ok(folder_id) = folder_id_str.parse::<i64>() else {
-            return;
-        };
-        let this = Rc::clone(self);
-        let xaml_root = match ui::window_xaml_root(&self.widgets.window) {
-            Ok(root) => root,
-            Err(error) => {
-                self.show_error(&format!("Could not get window root: {error:#}"));
-                return;
-            }
-        };
-        // Find current folder name
-        let folders = this.state().folders.clone();
-        let Some(folder) = folders.iter().find(|f| f.id.0 == folder_id) else {
-            return;
-        };
-        let Some(dialog) = self.require(mailin_winui_sys::ContentDialog::new(), "create dialog")
-        else {
-            return;
-        };
-        let Some(title) = self.require(ui::text("Rename Folder"), "build dialog text") else {
-            return;
-        };
-        let _ = dialog.SetTitle(&title);
-        let Some(panel) = self.require(
-            ui::stack_sm(mailin_winui_sys::Orientation::Vertical),
-            "lay out dialog",
-        ) else {
-            return;
-        };
-        ui::margin_lg(&panel).unwrap_or_else(|error| {
-            self.show_error(&format!("Could not lay out dialog: {error}"));
-        });
-        let Some(input) = self.require(
-            ui::text_box("New folder name", Some("New folder name")),
-            "create text box",
-        ) else {
-            return;
-        };
-        input.SetText(&folder.name).unwrap_or_else(|error| {
-            self.show_error(&format!("Could not fill dialog text box: {error}"));
-        });
-        ui::append(&panel, &input).unwrap_or_else(|error| {
-            self.show_error(&format!("Could not lay out dialog: {error}"));
-        });
-        let _ = ui::set_content(&dialog, &panel);
-        let _ = dialog.SetPrimaryButtonText("Rename");
-        let _ = dialog.SetCloseButtonText("Cancel");
-        let this_clone = this.clone();
-        let _ = dialog.PrimaryButtonClick(move |_, _| {
-            let name = ui::text_value(&input).trim().to_string();
-            if !name.is_empty() {
-                this_clone
-                    .app
-                    .engine
-                    .rename_folder(FolderId(folder_id), name);
-                this_clone.refresh_folders();
-            }
-        });
-        let _ = ui::set_xaml_root(&dialog, &xaml_root);
-        let _ = dialog.ShowAsync();
-    }
-
-    fn delete_folder_action(self: &Rc<Self>, folder_id_str: &str) {
-        let Ok(folder_id) = folder_id_str.parse::<i64>() else {
-            return;
-        };
-        let this = Rc::clone(self);
-        let xaml_root = match ui::window_xaml_root(&self.widgets.window) {
-            Ok(root) => root,
-            Err(error) => {
-                self.show_error(&format!("Could not get window root: {error:#}"));
-                return;
-            }
-        };
-        let Some(dialog) = self.require(mailin_winui_sys::ContentDialog::new(), "create dialog")
-        else {
-            return;
-        };
-        let Some(title) = self.require(ui::text("Delete Folder"), "build dialog text") else {
-            return;
-        };
-        let _ = dialog.SetTitle(&title);
-        let Some(panel) = self.require(
-            ui::stack_sm(mailin_winui_sys::Orientation::Vertical),
-            "lay out dialog",
-        ) else {
-            return;
-        };
-        ui::margin_lg(&panel).unwrap_or_else(|error| {
-            self.show_error(&format!("Could not lay out dialog: {error}"));
-        });
-        let Some(msg) = self.require(
-            ui::text("Are you sure you want to delete this folder? This action cannot be undone."),
-            "build dialog text",
-        ) else {
-            return;
-        };
-        ui::append(&panel, &msg).unwrap_or_else(|error| {
-            self.show_error(&format!("Could not lay out dialog: {error}"));
-        });
-        let _ = ui::set_content(&dialog, &panel);
-        let _ = dialog.SetPrimaryButtonText("Delete");
-        let _ = dialog.SetCloseButtonText("Cancel");
-        let _ = dialog.SetDefaultButton(mailin_winui_sys::ContentDialogButton::Close);
-        let this_clone = this.clone();
-        let _ = dialog.PrimaryButtonClick(move |_, _| {
-            this_clone.app.engine.delete_folder(FolderId(folder_id));
-            this_clone.refresh_folders();
-        });
-        let _ = ui::set_xaml_root(&dialog, &xaml_root);
-        let _ = dialog.ShowAsync();
-    }
-
-    /// Ask for confirmation, then permanently remove everything in the
-    /// selected account's Trash. Offered from the Trash folder's flyout.
-    fn empty_trash_action(self: &Rc<Self>) {
-        let Some(account_id) = self.state().selection.account else {
-            return;
-        };
-        let this = Rc::clone(self);
-        self.confirm_destructive(
-            "Empty Trash?",
-            "Every message in Trash will be permanently deleted. This action cannot be undone.",
-            "Empty Trash",
-            move || {
-                this.app.engine.empty_trash(account_id);
-                this.refresh_folders();
-                this.refresh_messages();
-                this.show_banner("Trash emptied");
-            },
-        );
-    }
-
-    fn subscribe_folder_action(self: &Rc<Self>, folder_id_str: &str, subscribe: bool) {
-        let Ok(folder_id) = folder_id_str.parse::<i64>() else {
-            return;
-        };
-        let this = Rc::clone(self);
-        this.app
-            .engine
-            .subscribe_folder(FolderId(folder_id), subscribe);
-        this.refresh_folders();
-    }
-
-    fn folder_properties_action(self: &Rc<Self>, folder_id_str: &str) {
-        let Ok(folder_id) = folder_id_str.parse::<i64>() else {
-            return;
-        };
-        let this = Rc::clone(self);
-        let xaml_root = match ui::window_xaml_root(&self.widgets.window) {
-            Ok(root) => root,
-            Err(error) => {
-                self.show_error(&format!("Could not get window root: {error:#}"));
-                return;
-            }
-        };
-        let folders = this.state().folders.clone();
-        let Some(folder) = folders.iter().find(|f| f.id.0 == folder_id) else {
-            return;
-        };
-        let Some(dialog) = self.require(mailin_winui_sys::ContentDialog::new(), "create dialog")
-        else {
-            return;
-        };
-        let Some(title) = self.require(ui::text("Folder Properties"), "build dialog text") else {
-            return;
-        };
-        let _ = dialog.SetTitle(&title);
-        let Some(panel) = self.require(
-            ui::stack_sm(mailin_winui_sys::Orientation::Vertical),
-            "lay out dialog",
-        ) else {
-            return;
-        };
-        ui::margin_lg(&panel).unwrap_or_else(|error| {
-            self.show_error(&format!("Could not lay out dialog: {error}"));
-        });
-        let info = format!(
-            "Name: {}\nRole: {:?}\nSubscribed: {}\nUnread: {}\nTotal messages: {}",
-            folder.name, folder.role, folder.subscribed, folder.unread_count, folder.message_count
-        );
-        let Some(msg) = self.require(ui::text(&info), "build dialog text") else {
-            return;
-        };
-        ui::append(&panel, &msg).unwrap_or_else(|error| {
-            self.show_error(&format!("Could not lay out dialog: {error}"));
-        });
-        let _ = ui::set_content(&dialog, &panel);
-        let _ = dialog.SetCloseButtonText("Close");
-        let _ = ui::set_xaml_root(&dialog, &xaml_root);
-        let _ = dialog.ShowAsync();
-    }
-
-    fn add_account(self: &Rc<Self>) {
-        let this = Rc::clone(self);
-        match account_dialog::present(
-            Arc::clone(&self.app),
-            account_dialog::AccountDialogMode::Add,
-            None,
-            move |id| {
-                this.refresh_accounts();
-                this.select_account(id);
-            },
-        ) {
-            Ok(_) => {}
-            Err(error) => self.show_error(&format!("Could not open the account wizard: {error:#}")),
-        }
-    }
-
-    fn edit_account(self: &Rc<Self>) {
-        let this = Rc::clone(self);
-        let account = self.state().selection.account;
-        let Some(account_id) = account else { return };
-        let Some(account) = self
-            .state()
-            .accounts
-            .iter()
-            .find(|a| a.id == account_id)
-            .cloned()
-        else {
-            return;
-        };
-        match account_dialog::present(
-            Arc::clone(&self.app),
-            account_dialog::AccountDialogMode::Edit,
-            Some(account),
-            move |id| {
-                this.refresh_accounts();
-                this.select_account(id);
-            },
-        ) {
-            Ok(_) => {}
-            Err(error) => self.show_error(&format!("Could not open the account wizard: {error:#}")),
-        }
-    }
-
-    /// Remove the selected account in the background.
-    ///
-    /// The account wizard's *Remove Account* button is today's removal path;
-    /// this direct entry point is kept for parity with the GTK account menu.
-    #[allow(dead_code)]
-    fn remove_account_id(self: &Rc<Self>, account_id: mailin_core::AccountId) {
-        let Some(account) = self
-            .state()
-            .accounts
-            .iter()
-            .find(|account| account.id == account_id)
-            .cloned()
-        else {
-            return;
-        };
-        let this = Rc::clone(self);
-        self.confirm_destructive(
-            "Remove account?",
-            &format!(
-                "Remove “{}” ({})? This deletes all local data for this account and cannot be undone.",
-                account.display_name, account.email
-            ),
-            "Remove",
-            move || {
-                // Deleting the account publishes `AccountsChanged`, which the
-                // event pump turns into a pane refresh on the UI thread.
-                let mailin = Arc::clone(&this.app.mailin);
-                std::thread::spawn(move || {
-                    if let Err(error) = mailin.remove_account(&account.id) {
-                        tracing::warn!(%error, "could not remove the account");
-                    }
-                });
-            },
-        );
-    }
-
-    /// Kept for parity with the GTK account menu. Today the removal paths are
-    /// Preferences → Accounts and the account wizard.
-    #[allow(dead_code)]
-    fn remove_account(self: &Rc<Self>) {
-        let Some(account_id) = self.state().selection.account else {
-            return;
-        };
-        self.remove_account_id(account_id);
-    }
-
-    /// Show the keyboard shortcuts help dialog.
-    fn show_shortcuts_help(self: &Rc<Self>) {
-        // Re-activate the help dialog when it is already open. The dialog is
-        // cloned out of the cell first: showing it can close it again, and
-        // the close handler needs the cell mutably.
-        let existing = self.widgets.shortcuts_window.borrow().clone();
-        if let Some(existing) = existing {
-            let _ = existing.ShowAsync();
-            return;
-        }
-
-        let xaml_root = match ui::window_xaml_root(&self.widgets.window) {
-            Ok(root) => root,
-            Err(error) => {
-                tracing::error!(%error, "could not get the window's XAML root");
-                return;
-            }
-        };
-
-        let shortcuts_dialog = match build_shortcuts_window(&xaml_root) {
-            Ok(dialog) => dialog,
-            Err(error) => {
-                tracing::error!(%error, "could not create the shortcuts dialog");
-                return;
-            }
-        };
-
-        *self.widgets.shortcuts_window.borrow_mut() = Some(shortcuts_dialog.clone());
-
-        // Drop the cached reference once the dialog closes so the next F1
-        // opens a fresh one.
-        let this = Rc::clone(self);
-        match shortcuts_dialog.Closed(move |_, _| {
-            *this.widgets.shortcuts_window.borrow_mut() = None;
-        }) {
-            Ok(revoker) => self.events.keep(revoker),
-            Err(error) => {
-                tracing::warn!(%error, "could not watch the shortcuts dialog for closing")
-            }
-        }
-
-        let _ = shortcuts_dialog.ShowAsync();
-    }
-
-    /// Show a small About dialog. Settings and shortcuts have their own
-    /// surfaces; this one gives the app menu a third, discoverable destination.
-    fn show_about(self: &Rc<Self>) {
-        let Ok(xaml_root) = ui::window_xaml_root(&self.widgets.window) else {
-            tracing::error!("could not get the window's XAML root");
-            return;
-        };
-        let build = || -> Result<()> {
-            let dialog = ContentDialog::new().context("could not create the about dialog")?;
-            dialog.SetTitle(&ui::text("About Mailin")?)?;
-            dialog.SetPrimaryButtonText("Close")?;
-            dialog.SetDefaultButton(ContentDialogButton::Primary)?;
-            ui::set_xaml_root(&dialog, &xaml_root)?;
-
-            let content = ui::stack(Orientation::Vertical, 8.0)?;
-            ui::append(&content, &ui::heading2("Mailin")?)?;
-            ui::append(
-                &content,
-                &ui::text("A native mail client for IMAP and SMTP.")?,
-            )?;
-            ui::append(
-                &content,
-                &ui::text(&format!("Version {}", env!("CARGO_PKG_VERSION")))?,
-            )?;
-            ui::append(&content, &ui::caption("MIT OR Apache-2.0")?)?;
-            ui::set_content(&dialog, &content)?;
-            self.keep_dialog(dialog.clone());
-            let _ = dialog.ShowAsync();
-            Ok(())
-        };
-        if let Err(error) = build() {
-            tracing::error!(%error, "could not show the about dialog");
-        }
-    }
-
-    fn show_preferences(self: &Rc<Self>) {
-        let xaml_root = match ui::window_xaml_root(&self.widgets.window) {
-            Ok(root) => root,
-            Err(error) => {
-                tracing::error!(%error, "could not get the window's XAML root");
-                return;
-            }
-        };
-        let this = Rc::clone(self);
-        let this_remove = Rc::clone(self);
-        if let Err(error) = crate::preferences::show_preferences(
-            &self.app,
-            &xaml_root,
-            &self.events,
-            move || this.apply_config(),
-            move |id| this_remove.remove_account_id(id),
-        ) {
-            tracing::error!(%error, "could not show the preferences dialog");
-        }
-    }
-
-    // ---------------------------------------------------------------- events
-
-    fn drain_events(self: &Rc<Self>, events: &Mutex<broadcast::Receiver<Event>>) {
-        let mut accounts_changed = false;
-        let mut folders_changed = false;
-        let mut messages_changed = false;
-        let mut body_ready = None;
-        let mut account_error = None;
-        let mut action_failed = None;
-        let mut new_messages = Vec::new();
-        let mut outbox_changed = false;
-
-        {
-            let mut events = events.lock().unwrap_or_else(|error| error.into_inner());
-            loop {
-                match events.try_recv() {
-                    Ok(Event::AccountsChanged) => accounts_changed = true,
-                    Ok(Event::FoldersChanged { .. }) => folders_changed = true,
-                    Ok(Event::MessagesChanged { folder_id }) => {
-                        let state = self.state();
-                        if state.selection.search || state.selection.folder == Some(folder_id) {
-                            messages_changed = true;
-                        }
-                    }
-                    Ok(Event::NewMessages {
-                        account_id,
-                        count,
-                        message_ids,
-                        ..
-                    }) => new_messages.push((account_id, count, message_ids)),
-                    Ok(Event::BodyReady { message_id }) => body_ready = Some(message_id),
-                    Ok(Event::OutboxChanged) => outbox_changed = true,
-                    Ok(Event::AccountError {
-                        account_id,
-                        message,
-                        retryable,
-                        details,
-                    }) => {
-                        self.account_errors
-                            .borrow_mut()
-                            .insert(account_id, message.clone());
-                        account_error = Some((message, details, retryable));
-                    }
-                    Ok(Event::ScheduledActionRan { .. }) => {
-                        // A scheduled action moved messages around: refresh the
-                        // folders and the message list.
-                        folders_changed = true;
-                        messages_changed = true;
-                    }
-                    Ok(Event::ActionFailed {
-                        message,
-                        retryable,
-                        details,
-                        ..
-                    }) => action_failed = Some((message, details, retryable)),
-                    Ok(Event::SyncStatusChanged { account_id, status }) => {
-                        // The button follows every account's sync state, so a
-                        // sync of a background account also disables it.
-                        let syncing = status == mailin_core::model::SyncStatus::Syncing;
-                        self.update_syncing_accounts(account_id, syncing);
-                        {
-                            let mut started = self.sync_started.borrow_mut();
-                            if syncing {
-                                started.entry(account_id).or_insert_with(format::now_unix);
-                            } else {
-                                started.remove(&account_id);
-                            }
-                        }
-                        if status != mailin_core::model::SyncStatus::Error {
-                            self.account_errors.borrow_mut().remove(&account_id);
-                        }
-                    }
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Lagged(_)) => {
-                        // A slow UI is allowed to miss events: refresh everything
-                        // that is visible instead.
-                        accounts_changed = true;
-                        folders_changed = true;
-                        messages_changed = true;
-                    }
-                    Err(TryRecvError::Closed) => break,
-                }
-            }
-        }
-
-        if accounts_changed {
-            self.refresh_accounts();
-        } else if folders_changed {
-            self.refresh_folders();
-        }
-        if messages_changed {
-            self.refresh_messages();
-        }
-        if let Some(message_id) = body_ready {
-            self.resolve_pending_attachment(message_id);
-            if self.state().selection.message == Some(message_id) {
-                self.render_body(message_id);
-                self.render_attachments(message_id);
-                if let Some(message) = self.selected_message() {
-                    self.render_headers(&message);
-                    self.update_actions(&message);
-                }
-            }
-        }
-        for (account_id, count, message_ids) in new_messages {
-            let account = self
-                .state()
-                .accounts
-                .iter()
-                .find(|account| account.id == account_id)
-                .map(|account| account.email.clone())
-                .unwrap_or_else(|| "Mailin".to_owned());
-            let text = format!(
-                "{} in {account}",
-                mailin_core::plural(count, "new message", "new messages")
-            );
-            self.show_banner(&text);
-            self.show_toast_notification(account_id, &text, &message_ids);
-        }
-        if outbox_changed {
-            // Read the flag and drop the guard first: refresh_messages() and
-            // refresh_folders() lock `state` again, which would deadlock here.
-            let show_outbox = self.state().show_outbox;
-            if show_outbox {
-                self.refresh_messages();
-            } else {
-                self.refresh_folders();
-            }
-        }
-        if let Some((message, details, retryable)) = account_error {
-            self.show_error_with_details(&message, &details, retryable);
-        } else if let Some((message, details, retryable)) = action_failed {
-            self.show_error_with_details(&message, &details, retryable);
-        }
-        self.update_sync_status_chip();
-    }
-
-    // -------------------------------------------------------------- actions
-
-    fn sync_now(&self) {
-        let state = self.state();
-        let account_ids: Vec<mailin_core::AccountId> = if state.selection.unified {
-            state.accounts.iter().map(|account| account.id).collect()
-        } else {
-            state.selection.account.into_iter().collect()
-        };
-        drop(state);
-        if account_ids.is_empty() {
-            return;
-        }
-        // The sync button stays disabled until every queued account is idle
-        // again, so a second click cannot queue duplicate syncs.
-        self.set_syncing(true);
-        for account in account_ids {
-            self.app.engine.sync_account(account);
-        }
-    }
-
-    /// Enable or disable the Sync button and show the progress in the
-    /// status chip.
-    fn set_syncing(&self, syncing: bool) {
-        let _ = ui::set_enabled(&self.widgets.sync, !syncing);
-        if syncing {
-            let _ = self.widgets.sync_status.SetText("Syncing…");
-        }
-    }
-
-    /// Track which accounts are syncing so the button is only re-enabled
-    /// when no account is running a sync.
-    fn update_syncing_accounts(&self, account_id: AccountId, syncing: bool) {
-        let mut accounts = self.syncing_accounts.borrow_mut();
-        if syncing {
-            accounts.insert(account_id);
-        } else {
-            accounts.remove(&account_id);
-        }
-        let busy = !accounts.is_empty();
-        drop(accounts);
-        let _ = ui::set_enabled(&self.widgets.sync, !busy);
-    }
 }
+
+mod accounts;
+mod actions;
+mod bulk;
+mod compose_actions;
+mod events;
+mod folders;
+mod messages;
+mod reader;
+
+/// Register a keyboard accelerator on an element of the window.
+///
+/// Attach it to the window's content root for app-wide shortcuts, or to a
+/// pane to keep a shortcut scoped to that pane's focus. The returned revoker
+/// must be kept alive for as long as the shortcut should work; callers store
+/// it alongside their other window event revokers.
+fn add_accelerator(
+    element: &impl Interface,
+    key: VirtualKey,
+    modifiers: Option<VirtualKeyModifiers>,
+    handler: impl Fn() + 'static,
+) -> Result<EventRevoker> {
+    let accelerator =
+        KeyboardAccelerator::new().context("could not create a keyboard accelerator")?;
+    accelerator.SetKey(key)?;
+    if let Some(modifiers) = modifiers {
+        accelerator.SetModifiers(modifiers)?;
+    }
+    let revoker = accelerator.Invoked(move |_, _| handler())?;
+    ui::add_keyboard_accelerator(element, &accelerator)?;
+    Ok(revoker)
+}
+
+/// Wire events, actions and the core event pump.
+fn connect(this: &Rc<MainWindow>) -> Result<()> {
+    let closed_revoker = this.widgets.window.Closed({
+        let closed = Rc::clone(this);
+        move |_, _| {
+            closed.closed.store(true, Ordering::Relaxed);
+            // C5: save window geometry on close. The WinUI layout has no
+            // draggable split, so the paned position stays at its default.
+            if let Ok(app_window) = closed
+                .widgets
+                .window
+                .cast::<mailin_winui_sys::IWindow2>()
+                .and_then(|window| window.AppWindow())
+                && let Ok(size) = app_window.Size()
+                && size.width > 0
+                && size.height > 0
+            {
+                closed.persist_ui(|config| {
+                    config.ui.window_width = size.width;
+                    config.ui.window_height = size.height;
+                    config.ui.paned_position = 200;
+                });
+            }
+        }
+    })?;
+    this.events.keep(closed_revoker);
+
+    this.events
+        .keep(ui::on_selection_changed(&this.widgets.account_combo, {
+            let this = Rc::clone(this);
+            move || {
+                if this.programmatic.load(Ordering::Relaxed) {
+                    return;
+                }
+                let index = ui::selected_index(&this.widgets.account_combo);
+                // Keep the folder-pane switcher in step with the header one.
+                this.programmatic.store(true, Ordering::Relaxed);
+                ui::select_index(&this.widgets.sidebar_account_combo, index);
+                this.programmatic.store(false, Ordering::Relaxed);
+                this.account_combo_selected(index);
+            }
+        })?);
+
+    this.events.keep(ui::on_selection_changed(
+        &this.widgets.sidebar_account_combo,
+        {
+            let this = Rc::clone(this);
+            move || {
+                if this.programmatic.load(Ordering::Relaxed) {
+                    return;
+                }
+                let index = ui::selected_index(&this.widgets.sidebar_account_combo);
+                this.programmatic.store(true, Ordering::Relaxed);
+                ui::select_index(&this.widgets.account_combo, index);
+                this.programmatic.store(false, Ordering::Relaxed);
+                this.account_combo_selected(index);
+            }
+        },
+    )?);
+
+    this.events
+        .keep(ui::on_click(&this.widgets.message_empty_action, {
+            let this = Rc::clone(this);
+            move || match this.empty_action.get() {
+                EmptyAction::ClearSearch => this.clear_search(),
+                EmptyAction::Retry => {
+                    this.show_banner("Retrying…");
+                    this.sync_now();
+                }
+                EmptyAction::None => {}
+            }
+        })?);
+    this.events
+        .keep(ui::on_click(&this.widgets.folder_status_action, {
+            let this = Rc::clone(this);
+            move || {
+                this.show_banner("Retrying…");
+                this.sync_now();
+            }
+        })?);
+    this.events.keep(ui::on_click(&this.widgets.add_account, {
+        let this = Rc::clone(this);
+        move || this.add_account()
+    })?);
+    this.events.keep(ui::on_click(&this.widgets.edit_account, {
+        let this = Rc::clone(this);
+        move || this.edit_account()
+    })?);
+    this.events.keep(ui::on_click(&this.widgets.welcome_add, {
+        let this = Rc::clone(this);
+        move || this.add_account()
+    })?);
+    this.events.keep(ui::on_click(&this.widgets.compose, {
+        let this = Rc::clone(this);
+        move || this.open_compose_new()
+    })?);
+    this.events.keep(ui::on_click(&this.widgets.sync, {
+        let this = Rc::clone(this);
+        move || this.sync_now()
+    })?);
+    this.events
+        .keep(ui::on_click(&this.widgets.banner_details, {
+            let this = Rc::clone(this);
+            move || this.show_error_details()
+        })?);
+    this.events.keep(ui::on_click(&this.widgets.banner_retry, {
+        let this = Rc::clone(this);
+        move || {
+            this.show_banner("Retrying…");
+            this.sync_now();
+        }
+    })?);
+    this.events.keep(ui::on_click(&this.widgets.search_button, {
+        let this = Rc::clone(this);
+        move || this.run_search()
+    })?);
+    this.events
+        .keep(ui::on_selection_changed(&this.widgets.search_scope, {
+            let this = Rc::clone(this);
+            move || {
+                if this.programmatic.load(Ordering::Relaxed) || !this.state().selection.search {
+                    return;
+                }
+                this.run_search();
+            }
+        })?);
+    this.events
+        .keep(ui::on_selection_changed(&this.widgets.search_history, {
+            let this = Rc::clone(this);
+            move || {
+                if this.programmatic.load(Ordering::Relaxed) || !this.state().selection.search {
+                    return;
+                }
+                let index = ui::selected_index(&this.widgets.search_history);
+                let Some(query) = index
+                    .checked_sub(1)
+                    .and_then(|index| this.state().search_queries.get(index).cloned())
+                else {
+                    return;
+                };
+                let _ = ui::set_text_value(&this.widgets.search, &query);
+                this.run_search();
+            }
+        })?);
+    this.events
+        .keep(ui::on_selection_changed(&this.widgets.bulk_actions, {
+            let this = Rc::clone(this);
+            move || this.run_bulk_action()
+        })?);
+    this.events.keep(ui::on_text_changed(&this.widgets.search, {
+        let this = Rc::clone(this);
+        move || {
+            if ui::text_value(&this.widgets.search).trim().is_empty() {
+                this.clear_search();
+            }
+        }
+    })?);
+    // Enter in the search box runs the search.
+    this.events
+        .keep(this.widgets.search.cast::<IUIElement>()?.KeyDown({
+            let this = Rc::downgrade(this);
+            move |_, args| {
+                let Some(args) = args.as_ref() else {
+                    return;
+                };
+                if let Ok(key) = args.Key()
+                    && key == mailin_winui_sys::VirtualKey::Enter
+                {
+                    if let Some(this) = this.upgrade() {
+                        this.run_search();
+                    }
+                    let _ = args.SetHandled(true);
+                }
+            }
+        })?);
+    this.events.keep(ui::on_click(&this.widgets.load_more, {
+        let this = Rc::clone(this);
+        move || this.request_more()
+    })?);
+
+    // Fetch the next page when the user scrolls close to the bottom of a
+    // large folder. The Load more button's visibility is the "has more" flag.
+    // A one-shot dispatcher timer debounces the burst of ViewChanged events
+    // that a refresh produces.
+    {
+        let loading = Rc::new(std::cell::Cell::new(false));
+        let timer = DispatcherQueue::GetForCurrentThread()
+            .ok()
+            .and_then(|queue| queue.CreateTimer().ok());
+        if let Some(ref timer) = timer {
+            let _ = timer.SetInterval(windows_time::TimeSpan {
+                duration: 400 * 10_000,
+            });
+            let _ = timer.SetIsRepeating(false);
+            let loading_for_tick = Rc::clone(&loading);
+            if let Ok(revoker) = timer.Tick(move |_, _| {
+                loading_for_tick.set(false);
+            }) {
+                this.events.keep(revoker);
+            }
+        }
+        this.events.keep(this.widgets.message_scroll.ViewChanged({
+            let this = Rc::clone(this);
+            let loading = Rc::clone(&loading);
+            let timer = timer.clone();
+            move |_, _| {
+                let has_more = this.state().has_more;
+                if loading.get() || !has_more {
+                    return;
+                }
+                let (Ok(offset), Ok(page), Ok(total)) = (
+                    this.widgets.message_scroll.VerticalOffset(),
+                    this.widgets.message_scroll.ViewportHeight(),
+                    this.widgets.message_scroll.ExtentHeight(),
+                ) else {
+                    return;
+                };
+                let Some(remaining) = mailin_core::remaining_viewports(offset, page, total) else {
+                    return;
+                };
+                if !mailin_core::should_load_next_page(remaining, 0.5, true) {
+                    return;
+                }
+                loading.set(true);
+                if let Some(ref timer) = timer {
+                    let _ = timer.Start();
+                }
+                this.request_more();
+            }
+        })?);
+    }
+    this.events.keep(ui::on_click(&this.widgets.read_button, {
+        let this = Rc::clone(this);
+        move || this.toggle_seen()
+    })?);
+    this.events.keep(ui::on_click(&this.widgets.flag_button, {
+        let this = Rc::clone(this);
+        move || this.toggle_flagged()
+    })?);
+    this.events
+        .keep(ui::on_click(&this.widgets.archive_button, {
+            let this = Rc::clone(this);
+            move || this.archive_selected()
+        })?);
+    this.events.keep(ui::on_click(&this.widgets.trash_button, {
+        let this = Rc::clone(this);
+        move || this.delete_selected()
+    })?);
+    this.events.keep(ui::on_click(&this.widgets.junk_button, {
+        let this = Rc::clone(this);
+        move || this.mark_selected_junk(true)
+    })?);
+    this.events
+        .keep(ui::on_click(&this.widgets.outbox_retry_button, {
+            let this = Rc::clone(this);
+            move || this.outbox_retry_selected()
+        })?);
+    this.events
+        .keep(ui::on_click(&this.widgets.outbox_discard_button, {
+            let this = Rc::clone(this);
+            move || this.outbox_discard_selected()
+        })?);
+    this.events
+        .keep(ui::on_click(&this.widgets.outbox_edit_button, {
+            let this = Rc::clone(this);
+            move || this.outbox_edit_selected()
+        })?);
+    this.events.keep(ui::on_click(&this.widgets.html_button, {
+        let this = Rc::clone(this);
+        move || {
+            let mode = !this.html_mode.load(Ordering::Relaxed);
+            this.html_mode.store(mode, Ordering::Relaxed);
+            // Copy the id out of the state: the guard must not be held
+            // while `render_body` locks the state again.
+            let message_id = this.state().selection.message;
+            if let Some(message_id) = message_id {
+                this.render_body(message_id);
+            }
+        }
+    })?);
+    this.events.keep(ui::on_click(&this.widgets.pgp_action, {
+        let this = Rc::clone(this);
+        move || {
+            // Copy the id out of the state: the guard must not be held
+            // while the body is decrypted.
+            let message_id = this.state().selection.message;
+            if let Some(message_id) = message_id {
+                this.decrypt_pgp_body(message_id);
+            }
+        }
+    })?);
+    this.events.keep(ui::on_click(&this.widgets.remote_once, {
+        let this = Rc::clone(this);
+        move || {
+            let Some(message_id) = this.state().selection.message else {
+                return;
+            };
+            this.state().remote_allowed = Some(message_id);
+            let _ = ui::set_visible(&this.widgets.remote_panel, false);
+            this.render_body(message_id);
+        }
+    })?);
+    this.events.keep(ui::on_click(&this.widgets.remote_trust, {
+        let this = Rc::clone(this);
+        move || this.trust_current_sender()
+    })?);
+    this.events
+        .keep(ui::on_click(&this.widgets.remote_dismiss, {
+            let this = Rc::clone(this);
+            move || {
+                let _ = ui::set_visible(&this.widgets.remote_panel, false);
+            }
+        })?);
+    this.events.keep(ui::on_click(&this.widgets.reply_button, {
+        let this = Rc::clone(this);
+        move || this.compose_reply(false)
+    })?);
+    this.events
+        .keep(ui::on_click(&this.widgets.reply_all_button, {
+            let this = Rc::clone(this);
+            move || this.compose_reply(true)
+        })?);
+    this.events
+        .keep(ui::on_click(&this.widgets.forward_button, {
+            let this = Rc::clone(this);
+            move || this.compose_forward()
+        })?);
+
+    // Event pump. Polling the broadcast channel on the UI thread keeps every
+    // store read where the widgets are.
+    let events = Arc::new(Mutex::new(this.app.mailin.subscribe()));
+    let queue =
+        DispatcherQueue::GetForCurrentThread().context("the UI thread has no dispatcher queue")?;
+    let timer = queue
+        .CreateTimer()
+        .context("could not create the event timer")?;
+    timer.SetInterval(windows_time::TimeSpan {
+        duration: EVENT_POLL_MILLIS * 10_000,
+    })?;
+    timer.SetIsRepeating(true)?;
+    let timer_for_tick = timer.clone();
+    let this_for_tick = Rc::clone(this);
+    let tick_revoker = timer.Tick(move |_, _| {
+        if this_for_tick.closed.load(Ordering::Relaxed) {
+            let _ = timer_for_tick.Stop();
+            return;
+        }
+        this_for_tick.drain_events(&events);
+    })?;
+    this.events.keep(tick_revoker);
+    timer.Start().context("could not start the event timer")?;
+
+    // Keyboard navigation for message list: Up/Down to navigate, Space to toggle
+    // selection, Enter to open message.
+    let message_scroll = this.widgets.message_scroll.clone();
+    let this_weak = Rc::downgrade(this);
+    let key_down_revoker = message_scroll
+        .cast::<IUIElement>()?
+        .KeyDown(move |_, args| {
+            let Some(args) = args.as_ref() else {
+                return;
+            };
+            if let Some(this) = this_weak.upgrade()
+                && let Ok(key) = args.Key()
+            {
+                let handled = match key {
+                    VirtualKey::Up => {
+                        this.select_previous_message();
+                        true
+                    }
+                    VirtualKey::Down => {
+                        this.select_next_message();
+                        true
+                    }
+                    VirtualKey::Space => {
+                        this.toggle_current_selection();
+                        true
+                    }
+                    VirtualKey::Enter => {
+                        this.open_selected_message();
+                        true
+                    }
+                    _ => false,
+                };
+                if handled {
+                    let _ = args.SetHandled(true);
+                }
+            }
+        })?;
+    this.events.keep(key_down_revoker);
+
+    Ok(())
+}
+
+mod rows;
+pub(crate) use rows::folder_title;
+use rows::{
+    build_shortcuts_window, folder_row, install_control_resources, message_row,
+    outbox_entry_recipient, outbox_entry_row, signature_label,
+};
 
 // The mailto: draft is captured from the protocol activation at launch and
 // consumed when the main window is (or becomes) ready.
@@ -5481,18 +2112,25 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
     let search_for_size = search.clone();
     let compact_for_size = Rc::clone(&compact_toolbar);
     let has_accounts_for_size = Rc::clone(&has_accounts);
+    let root_for_scale = root.clone();
     let size_changed_token = window.SizeChanged(move |_sender, args| {
-        // `NewSize` lives on `ISizeChangedEventArgs`; the window's own event
-        // args type only carries the (empty) window-specific interface.
+        // Window.SizeChanged delivers WindowSizeChangedEventArgs, whose
+        // Size() is the window size in *physical* pixels. (ISizeChangedEventArgs
+        // is the FrameworkElement event's args type — casting to it fails at
+        // runtime and silently yielded width 0, i.e. permanent mobile layout.)
         let size = args
             .as_ref()
-            .and_then(|args| {
-                args.cast::<mailin_winui_sys::ISizeChangedEventArgs>()
-                    .ok()
-                    .and_then(|args| args.NewSize().ok())
-            })
+            .and_then(|args| args.Size().ok())
             .unwrap_or_default();
-        let width = size.width as f64;
+        // Breakpoints are in effective pixels: undo the display scale so
+        // 200% scaling does not halve every threshold.
+        let scale = root_for_scale
+            .cast::<mailin_winui_sys::IUIElement>()
+            .ok()
+            .and_then(|element| element.RasterizationScale().ok())
+            .filter(|scale| *scale > 0.0)
+            .unwrap_or(1.0);
+        let width = size.width as f64 / scale;
 
         // Do not resize the window back to a hard minimum: snapped layouts
         // place windows narrower than that on purpose. The responsive code
@@ -5570,8 +2208,11 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
     })?;
 
     // Open links in the system browser/mail client instead of navigating
-    // the reader WebView. Anything that is not About/HTTP(S)/mailto is
-    // cancelled outright.
+    // the reader WebView — but only for user-initiated navigations. A mail
+    // can carry `<meta http-equiv="refresh">` or an auto-submitting form;
+    // without the gesture check those would pop the system browser (a
+    // phishing vector) without any click. GTK enforces the same rule via
+    // WebKit's `is_user_gesture()`.
     let link_token = body_html.NavigationStarting(move |_, args| {
         let Some(args) = args.as_ref() else {
             return;
@@ -5585,7 +2226,9 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
                 || lower.starts_with("mailto:")
             {
                 let _ = args.SetCancel(true);
-                crate::platform::open_url(&uri);
+                if args.IsUserInitiated().unwrap_or(false) {
+                    crate::platform::open_url(&uri);
+                }
             } else {
                 let _ = args.SetCancel(true);
             }
@@ -5619,6 +2262,7 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
         folder_events: ui::Revokers::default(),
         message_events: ui::Revokers::default(),
         attachment_events: ui::Revokers::default(),
+        toast_events: ui::Revokers::default(),
         dialogs: std::cell::RefCell::new(Vec::new()),
         dialog_events: ui::Revokers::default(),
         error_details: std::cell::RefCell::new(String::new()),
@@ -5627,10 +2271,16 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
         sync_clock_timer: std::cell::RefCell::new(None),
         empty_action: std::cell::Cell::new(EmptyAction::None),
         checkboxes: std::cell::RefCell::new(Vec::new()),
-        checkboxes_by_id: std::cell::RefCell::new(HashMap::new()),
         rows_by_id: std::cell::RefCell::new(HashMap::new()),
         actions_by_id: std::cell::RefCell::new(HashMap::new()),
         find_open: std::cell::Cell::new(false),
+        reader_ready: std::cell::Cell::new(false),
+        reader_failed: std::cell::Cell::new(false),
+        pending_reader_document: std::cell::RefCell::new(None),
+        reader_generation: std::cell::Cell::new(0),
+        messages_inflight: std::cell::Cell::new(false),
+        messages_pending: std::cell::Cell::new(false),
+        messages_generation: std::cell::Cell::new(0),
         selection_mode: std::cell::Cell::new(false),
         syncing_accounts: std::cell::RefCell::new(std::collections::HashSet::new()),
         widgets: Widgets {
@@ -5873,7 +2523,7 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
             let this = Rc::downgrade(&this);
             move || {
                 if let Some(this) = this.upgrade() {
-                    this.open_compose(this.new_draft());
+                    this.open_compose_new();
                 }
             }
         },
@@ -6216,1143 +2866,37 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
     let _window = ui::keep_alive(&window);
     window.Activate().context("could not show the window")?;
     tracing::info!("WinUI window activated");
+
+    // Initialize the reader WebView2 now that the window is live. Documents
+    // requested before this point are parked on MainWindow and navigated by
+    // the readiness callback; a failure is surfaced, never swallowed.
+    {
+        let this_for_ready = Rc::downgrade(&this);
+        let this_for_failure = Rc::downgrade(&this);
+        crate::webview::start(
+            &this.widgets.body_html,
+            move || {
+                let Some(this) = this_for_ready.upgrade() else {
+                    return;
+                };
+                this.reader_ready.set(true);
+                let parked = this.pending_reader_document.borrow_mut().take();
+                if let Some(document) = parked {
+                    this.navigate_reader(document);
+                }
+            },
+            move |message| {
+                let Some(this) = this_for_failure.upgrade() else {
+                    return;
+                };
+                this.reader_failed.set(true);
+                this.show_error(&format!(
+                    "The message reader could not start: {message}. \
+                     Check that the WebView2 runtime is installed."
+                ));
+            },
+        )
+        .context("could not initialize the reader web view")?;
+    }
     Ok(window)
-}
-
-/// Register a keyboard accelerator on an element of the window.
-///
-/// Attach it to the window's content root for app-wide shortcuts, or to a
-/// pane to keep a shortcut scoped to that pane's focus. The returned revoker
-/// must be kept alive for as long as the shortcut should work; callers store
-/// it alongside their other window event revokers.
-fn add_accelerator(
-    element: &impl Interface,
-    key: VirtualKey,
-    modifiers: Option<VirtualKeyModifiers>,
-    handler: impl Fn() + 'static,
-) -> Result<EventRevoker> {
-    let accelerator =
-        KeyboardAccelerator::new().context("could not create a keyboard accelerator")?;
-    accelerator.SetKey(key)?;
-    if let Some(modifiers) = modifiers {
-        accelerator.SetModifiers(modifiers)?;
-    }
-    let revoker = accelerator.Invoked(move |_, _| handler())?;
-    ui::add_keyboard_accelerator(element, &accelerator)?;
-    Ok(revoker)
-}
-
-/// Wire events, actions and the core event pump.
-fn connect(this: &Rc<MainWindow>) -> Result<()> {
-    let closed_revoker = this.widgets.window.Closed({
-        let closed = Rc::clone(this);
-        move |_, _| {
-            closed.closed.store(true, Ordering::Relaxed);
-            // C5: save window geometry on close. The WinUI layout has no
-            // draggable split, so the paned position stays at its default.
-            if let Ok(app_window) = closed
-                .widgets
-                .window
-                .cast::<mailin_winui_sys::IWindow2>()
-                .and_then(|window| window.AppWindow())
-                && let Ok(size) = app_window.Size()
-                && size.width > 0
-                && size.height > 0
-            {
-                closed.persist_ui(|config| {
-                    config.ui.window_width = size.width;
-                    config.ui.window_height = size.height;
-                    config.ui.paned_position = 200;
-                });
-            }
-        }
-    })?;
-    this.events.keep(closed_revoker);
-
-    this.events
-        .keep(ui::on_selection_changed(&this.widgets.account_combo, {
-            let this = Rc::clone(this);
-            move || {
-                if this.programmatic.load(Ordering::Relaxed) {
-                    return;
-                }
-                let index = ui::selected_index(&this.widgets.account_combo);
-                // Keep the folder-pane switcher in step with the header one.
-                this.programmatic.store(true, Ordering::Relaxed);
-                ui::select_index(&this.widgets.sidebar_account_combo, index);
-                this.programmatic.store(false, Ordering::Relaxed);
-                this.account_combo_selected(index);
-            }
-        })?);
-
-    this.events.keep(ui::on_selection_changed(
-        &this.widgets.sidebar_account_combo,
-        {
-            let this = Rc::clone(this);
-            move || {
-                if this.programmatic.load(Ordering::Relaxed) {
-                    return;
-                }
-                let index = ui::selected_index(&this.widgets.sidebar_account_combo);
-                this.programmatic.store(true, Ordering::Relaxed);
-                ui::select_index(&this.widgets.account_combo, index);
-                this.programmatic.store(false, Ordering::Relaxed);
-                this.account_combo_selected(index);
-            }
-        },
-    )?);
-
-    this.events
-        .keep(ui::on_click(&this.widgets.message_empty_action, {
-            let this = Rc::clone(this);
-            move || match this.empty_action.get() {
-                EmptyAction::ClearSearch => this.clear_search(),
-                EmptyAction::Retry => {
-                    this.show_banner("Retrying…");
-                    this.sync_now();
-                }
-                EmptyAction::None => {}
-            }
-        })?);
-    this.events
-        .keep(ui::on_click(&this.widgets.folder_status_action, {
-            let this = Rc::clone(this);
-            move || {
-                this.show_banner("Retrying…");
-                this.sync_now();
-            }
-        })?);
-    this.events.keep(ui::on_click(&this.widgets.add_account, {
-        let this = Rc::clone(this);
-        move || this.add_account()
-    })?);
-    this.events.keep(ui::on_click(&this.widgets.edit_account, {
-        let this = Rc::clone(this);
-        move || this.edit_account()
-    })?);
-    this.events.keep(ui::on_click(&this.widgets.welcome_add, {
-        let this = Rc::clone(this);
-        move || this.add_account()
-    })?);
-    this.events.keep(ui::on_click(&this.widgets.compose, {
-        let this = Rc::clone(this);
-        move || this.open_compose(this.new_draft())
-    })?);
-    this.events.keep(ui::on_click(&this.widgets.sync, {
-        let this = Rc::clone(this);
-        move || this.sync_now()
-    })?);
-    this.events
-        .keep(ui::on_click(&this.widgets.banner_details, {
-            let this = Rc::clone(this);
-            move || this.show_error_details()
-        })?);
-    this.events.keep(ui::on_click(&this.widgets.banner_retry, {
-        let this = Rc::clone(this);
-        move || {
-            this.show_banner("Retrying…");
-            this.sync_now();
-        }
-    })?);
-    this.events.keep(ui::on_click(&this.widgets.search_button, {
-        let this = Rc::clone(this);
-        move || this.run_search()
-    })?);
-    this.events
-        .keep(ui::on_selection_changed(&this.widgets.search_scope, {
-            let this = Rc::clone(this);
-            move || {
-                if this.programmatic.load(Ordering::Relaxed) || !this.state().selection.search {
-                    return;
-                }
-                this.run_search();
-            }
-        })?);
-    this.events
-        .keep(ui::on_selection_changed(&this.widgets.search_history, {
-            let this = Rc::clone(this);
-            move || {
-                if this.programmatic.load(Ordering::Relaxed) || !this.state().selection.search {
-                    return;
-                }
-                let index = ui::selected_index(&this.widgets.search_history);
-                let Some(query) = index
-                    .checked_sub(1)
-                    .and_then(|index| this.state().search_queries.get(index).cloned())
-                else {
-                    return;
-                };
-                let _ = ui::set_text_value(&this.widgets.search, &query);
-                this.run_search();
-            }
-        })?);
-    this.events
-        .keep(ui::on_selection_changed(&this.widgets.bulk_actions, {
-            let this = Rc::clone(this);
-            move || this.run_bulk_action()
-        })?);
-    this.events.keep(ui::on_text_changed(&this.widgets.search, {
-        let this = Rc::clone(this);
-        move || {
-            if ui::text_value(&this.widgets.search).trim().is_empty() {
-                this.clear_search();
-            }
-        }
-    })?);
-    // Enter in the search box runs the search.
-    this.events
-        .keep(this.widgets.search.cast::<IUIElement>()?.KeyDown({
-            let this = Rc::downgrade(this);
-            move |_, args| {
-                let Some(args) = args.as_ref() else {
-                    return;
-                };
-                if let Ok(key) = args.Key()
-                    && key == mailin_winui_sys::VirtualKey::Enter
-                {
-                    if let Some(this) = this.upgrade() {
-                        this.run_search();
-                    }
-                    let _ = args.SetHandled(true);
-                }
-            }
-        })?);
-    this.events.keep(ui::on_click(&this.widgets.load_more, {
-        let this = Rc::clone(this);
-        move || this.request_more()
-    })?);
-    this.events.keep(ui::on_click(&this.widgets.read_button, {
-        let this = Rc::clone(this);
-        move || this.toggle_seen()
-    })?);
-    this.events.keep(ui::on_click(&this.widgets.flag_button, {
-        let this = Rc::clone(this);
-        move || this.toggle_flagged()
-    })?);
-    this.events
-        .keep(ui::on_click(&this.widgets.archive_button, {
-            let this = Rc::clone(this);
-            move || this.archive_selected()
-        })?);
-    this.events.keep(ui::on_click(&this.widgets.trash_button, {
-        let this = Rc::clone(this);
-        move || this.delete_selected()
-    })?);
-    this.events.keep(ui::on_click(&this.widgets.junk_button, {
-        let this = Rc::clone(this);
-        move || this.mark_selected_junk(true)
-    })?);
-    this.events
-        .keep(ui::on_click(&this.widgets.outbox_retry_button, {
-            let this = Rc::clone(this);
-            move || this.outbox_retry_selected()
-        })?);
-    this.events
-        .keep(ui::on_click(&this.widgets.outbox_discard_button, {
-            let this = Rc::clone(this);
-            move || this.outbox_discard_selected()
-        })?);
-    this.events
-        .keep(ui::on_click(&this.widgets.outbox_edit_button, {
-            let this = Rc::clone(this);
-            move || this.outbox_edit_selected()
-        })?);
-    this.events.keep(ui::on_click(&this.widgets.html_button, {
-        let this = Rc::clone(this);
-        move || {
-            let mode = !this.html_mode.load(Ordering::Relaxed);
-            this.html_mode.store(mode, Ordering::Relaxed);
-            // Copy the id out of the state: the guard must not be held
-            // while `render_body` locks the state again.
-            let message_id = this.state().selection.message;
-            if let Some(message_id) = message_id {
-                this.render_body(message_id);
-            }
-        }
-    })?);
-    this.events.keep(ui::on_click(&this.widgets.pgp_action, {
-        let this = Rc::clone(this);
-        move || {
-            // Copy the id out of the state: the guard must not be held
-            // while the body is decrypted.
-            let message_id = this.state().selection.message;
-            if let Some(message_id) = message_id {
-                this.decrypt_pgp_body(message_id);
-            }
-        }
-    })?);
-    this.events.keep(ui::on_click(&this.widgets.remote_once, {
-        let this = Rc::clone(this);
-        move || {
-            let Some(message_id) = this.state().selection.message else {
-                return;
-            };
-            this.state().remote_allowed = Some(message_id);
-            let _ = ui::set_visible(&this.widgets.remote_panel, false);
-            this.render_body(message_id);
-        }
-    })?);
-    this.events.keep(ui::on_click(&this.widgets.remote_trust, {
-        let this = Rc::clone(this);
-        move || this.trust_current_sender()
-    })?);
-    this.events
-        .keep(ui::on_click(&this.widgets.remote_dismiss, {
-            let this = Rc::clone(this);
-            move || {
-                let _ = ui::set_visible(&this.widgets.remote_panel, false);
-            }
-        })?);
-    this.events.keep(ui::on_click(&this.widgets.reply_button, {
-        let this = Rc::clone(this);
-        move || this.compose_reply(false)
-    })?);
-    this.events
-        .keep(ui::on_click(&this.widgets.reply_all_button, {
-            let this = Rc::clone(this);
-            move || this.compose_reply(true)
-        })?);
-    this.events
-        .keep(ui::on_click(&this.widgets.forward_button, {
-            let this = Rc::clone(this);
-            move || this.compose_forward()
-        })?);
-
-    // Event pump. Polling the broadcast channel on the UI thread keeps every
-    // store read where the widgets are.
-    let events = Arc::new(Mutex::new(this.app.mailin.subscribe()));
-    let queue =
-        DispatcherQueue::GetForCurrentThread().context("the UI thread has no dispatcher queue")?;
-    let timer = queue
-        .CreateTimer()
-        .context("could not create the event timer")?;
-    timer.SetInterval(windows_time::TimeSpan {
-        duration: EVENT_POLL_MILLIS * 10_000,
-    })?;
-    timer.SetIsRepeating(true)?;
-    let timer_for_tick = timer.clone();
-    let this_for_tick = Rc::clone(this);
-    let tick_revoker = timer.Tick(move |_, _| {
-        if this_for_tick.closed.load(Ordering::Relaxed) {
-            let _ = timer_for_tick.Stop();
-            return;
-        }
-        this_for_tick.drain_events(&events);
-    })?;
-    this.events.keep(tick_revoker);
-    timer.Start().context("could not start the event timer")?;
-
-    // Keyboard navigation for message list: Up/Down to navigate, Space to toggle
-    // selection, Enter to open message.
-    let message_scroll = this.widgets.message_scroll.clone();
-    let this_weak = Rc::downgrade(this);
-    let key_down_revoker = message_scroll
-        .cast::<IUIElement>()?
-        .KeyDown(move |_, args| {
-            let Some(args) = args.as_ref() else {
-                return;
-            };
-            if let Some(this) = this_weak.upgrade()
-                && let Ok(key) = args.Key()
-            {
-                let handled = match key {
-                    VirtualKey::Up => {
-                        this.select_previous_message();
-                        true
-                    }
-                    VirtualKey::Down => {
-                        this.select_next_message();
-                        true
-                    }
-                    VirtualKey::Space => {
-                        this.toggle_current_selection();
-                        true
-                    }
-                    VirtualKey::Enter => {
-                        this.open_selected_message();
-                        true
-                    }
-                    _ => false,
-                };
-                if handled {
-                    let _ = args.SetHandled(true);
-                }
-            }
-        })?;
-    this.events.keep(key_down_revoker);
-
-    Ok(())
-}
-
-/// Add the WinUI default styles. Without `XamlControlsResources` the templated
-/// controls (including WebView2) have no style and render as empty rectangles.
-fn install_control_resources() -> Result<()> {
-    let application = Application::Current().context("no current XAML application")?;
-    let resources =
-        ResourceDictionary::new().context("could not create the resource dictionary")?;
-    let controls: ResourceDictionary = ui::load(
-        "<XamlControlsResources xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" />",
-    )
-    .context("could not create XamlControlsResources; is the Windows App SDK runtime installed?")?;
-    resources
-        .MergedDictionaries()
-        .context("could not read the merged dictionaries")?
-        .Append(&controls)
-        .context("could not add XamlControlsResources")?;
-    application
-        .SetResources(&resources)
-        .context("could not install the application resources")
-}
-
-// ---------------------------------------------------------------- widgets
-
-fn signature_label(status: mailin_core::SignatureStatus) -> &'static str {
-    use mailin_core::SignatureStatus;
-    match status {
-        SignatureStatus::Valid => "valid",
-        SignatureStatus::Invalid => "invalid",
-        SignatureStatus::UnknownKey => "unknown key",
-        SignatureStatus::Error => "error",
-    }
-}
-
-fn role_marker(role: FolderRole) -> &'static str {
-    use design_tokens::glyph;
-    match role {
-        FolderRole::Inbox => glyph::INBOX,
-        FolderRole::Sent => glyph::SENT,
-        FolderRole::Drafts => glyph::DRAFTS,
-        FolderRole::Trash => glyph::TRASH,
-        FolderRole::Junk => glyph::JUNK,
-        FolderRole::Archive => glyph::ARCHIVE,
-        FolderRole::Snoozed => glyph::SENT,
-        FolderRole::Other => glyph::FOLDER,
-    }
-}
-
-/// The spoken name of a folder role, used for the accessibility name of the
-/// role glyph.
-fn role_name(role: FolderRole) -> &'static str {
-    match role {
-        FolderRole::Inbox => "Inbox",
-        FolderRole::Sent => "Sent",
-        FolderRole::Drafts => "Drafts",
-        FolderRole::Trash => "Trash",
-        FolderRole::Junk => "Junk",
-        FolderRole::Archive => "Archive",
-        FolderRole::Snoozed => "Snoozed",
-        FolderRole::Other => "Folder",
-    }
-}
-
-pub(crate) fn folder_title(folder: &Folder) -> String {
-    let leaf = if folder.delimiter.is_empty() {
-        folder.name.as_str()
-    } else {
-        folder
-            .name
-            .rsplit(folder.delimiter.as_str())
-            .next()
-            .unwrap_or(folder.name.as_str())
-    };
-    if leaf.is_empty() {
-        folder.name.clone()
-    } else {
-        leaf.to_owned()
-    }
-}
-
-fn folder_row(folder: &Folder, this: &Rc<MainWindow>) -> Result<Button> {
-    // A star column makes the name (and the unread badge after it) extend to
-    // the end of the row. A horizontal StackPanel cannot do this, and a Panel
-    // has no Padding property, so the spacing lives on its Margin.
-    let row = ui::grid_row(&[
-        (GridUnitType::Auto, 0.0),
-        (GridUnitType::Star, 1.0),
-        (GridUnitType::Auto, 0.0),
-    ])?;
-    ui::margin_all(&row, 6.0)?;
-    let marker = role_marker(folder.role);
-    let marker_block = ui::icon(marker)?;
-    // The role glyph is decoration; name it so it is announced as the
-    // folder kind instead of a meaningless icon name.
-    AutomationProperties::SetName(&marker_block, role_name(folder.role))?;
-    ui::append(&row, &marker_block)?;
-    let name = ui::text(&folder_title(folder))?;
-    ui::set_column(&name, 1)?;
-    ui::append(&row, &name)?;
-    let is_outbox = folder.id.is_outbox();
-    // The Outbox badge counts queued messages, not unread ones.
-    let badge_count = if is_outbox {
-        (folder.message_count > 0).then_some(folder.message_count)
-    } else if folder.unread_count > 0 {
-        Some(folder.unread_count)
-    } else {
-        None
-    };
-    let badge_words = |count: u32| {
-        if is_outbox {
-            mailin_core::plural(count, "queued message", "queued messages")
-        } else {
-            mailin_core::plural(count, "unread message", "unread messages")
-        }
-    };
-    if let Some(count) = badge_count {
-        let badge = ui::text(&count.to_string())?;
-        AutomationProperties::SetName(&badge, &badge_words(count))?;
-        ui::set_column(&badge, 2)?;
-        ui::append(&row, &badge)?;
-    }
-    let button_label = match badge_count {
-        Some(count) => format!("{}, {}", folder_title(folder), badge_words(count)),
-        None => folder_title(folder),
-    };
-    let button = ui::content_button(&row, Some(&button_label), None)?;
-    ui::padding(&button, 0.0, 0.0, 0.0, 0.0)?;
-    // Folder rows are Buttons, not a ListView with built-in selection state,
-    // so tint the current folder explicitly. Without this the only clue is
-    // the list title.
-    let selected = {
-        let state = this.state();
-        state.selection.folder == Some(folder.id) && !state.selection.search
-    };
-    if selected {
-        // Brush.Opacity is not exposed by the projection, so build the
-        // translucent selection brush from the active token colour in XAML.
-        let brush: mailin_winui_sys::SolidColorBrush = ui::load(&format!(
-            "<SolidColorBrush xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" \
-             Color=\"{}\" Opacity=\"0.16\" />",
-            design_tokens::tokens().colors.accent
-        ))?;
-        let control: IControl = button.cast()?;
-        control.SetBackground(&brush)?;
-    }
-
-    // Right-click context menu for folder operations
-    let flyout = MenuFlyout::new()?;
-    let folder_id = folder.id.0.to_string();
-
-    // Every action row needs both a `MenuFlyoutItemBase` for `Items()` and the
-    // concrete item to wire `Click`, so keep the pair around.
-    let item_base = |item: MenuFlyoutItem| -> Result<mailin_winui_sys::MenuFlyoutItemBase> {
-        item.cast().context("could not cast a menu item")
-    };
-
-    // New Folder
-    let new_folder_item = MenuFlyoutItem::new()?;
-    new_folder_item.SetText("New Folder")?;
-    let this_clone = this.clone();
-    let new_folder_revoker = new_folder_item.Click(move |_, _| {
-        this_clone.new_folder_action();
-    })?;
-    this.folder_events.keep(new_folder_revoker);
-    flyout.Items()?.Append(&item_base(new_folder_item)?)?;
-
-    // Rename Folder
-    let rename_item = MenuFlyoutItem::new()?;
-    rename_item.SetText("Rename Folder")?;
-    let this_clone = this.clone();
-    let folder_id_clone = folder_id.clone();
-    let rename_revoker = rename_item.Click(move |_, _| {
-        this_clone.rename_folder_action(&folder_id_clone);
-    })?;
-    this.folder_events.keep(rename_revoker);
-    flyout.Items()?.Append(&item_base(rename_item)?)?;
-
-    // Delete Folder
-    let delete_item = MenuFlyoutItem::new()?;
-    delete_item.SetText("Delete Folder")?;
-    let this_clone = this.clone();
-    let folder_id_clone = folder_id.clone();
-    let delete_revoker = delete_item.Click(move |_, _| {
-        this_clone.delete_folder_action(&folder_id_clone);
-    })?;
-    this.folder_events.keep(delete_revoker);
-    flyout.Items()?.Append(&item_base(delete_item)?)?;
-
-    // Empty Trash — only for the Trash folder.
-    if folder.role == FolderRole::Trash {
-        let empty_trash_item = MenuFlyoutItem::new()?;
-        empty_trash_item.SetText("Empty Trash…")?;
-        let this_clone = this.clone();
-        let empty_trash_revoker = empty_trash_item.Click(move |_, _| {
-            this_clone.empty_trash_action();
-        })?;
-        this.folder_events.keep(empty_trash_revoker);
-        flyout.Items()?.Append(&item_base(empty_trash_item)?)?;
-    }
-
-    // Subscribe/Unsubscribe
-    let sub_text = if folder.subscribed {
-        "Unsubscribe"
-    } else {
-        "Subscribe"
-    };
-    let sub_item = MenuFlyoutItem::new()?;
-    sub_item.SetText(sub_text)?;
-    let this_clone = this.clone();
-    let folder_id_clone = folder_id.clone();
-    let sub_scribed = folder.subscribed;
-    let sub_revoker = sub_item.Click(move |_, _| {
-        this_clone.subscribe_folder_action(&folder_id_clone, !sub_scribed);
-    })?;
-    this.folder_events.keep(sub_revoker);
-    flyout.Items()?.Append(&item_base(sub_item)?)?;
-
-    // Properties
-    let props_item = MenuFlyoutItem::new()?;
-    props_item.SetText("Properties")?;
-    let this_clone = this.clone();
-    let folder_id_clone = folder_id.clone();
-    let props_revoker = props_item.Click(move |_, _| {
-        this_clone.folder_properties_action(&folder_id_clone);
-    })?;
-    this.folder_events.keep(props_revoker);
-    flyout.Items()?.Append(&item_base(props_item)?)?;
-
-    // ContextFlyout gives pointer right-click and Shift+F10/Menu key for free.
-    let button_element: mailin_winui_sys::UIElement = button.cast()?;
-    let flyout_base: mailin_winui_sys::FlyoutBase = flyout.cast()?;
-    let _ = button_element.SetContextFlyout(&flyout_base);
-
-    Ok(button)
-}
-
-/// The parts of a rendered message row: the row grid, the content button,
-/// the selection checkbox, the quick-action bar and the thread toggle.
-type MessageRowParts = (
-    Grid,
-    Button,
-    CheckBox,
-    Option<StackPanel>,
-    Option<ToggleButton>,
-);
-
-/// Build one message row: a selection checkbox beside the content button.
-///
-/// Returns the row grid, the content button (single click opens the message)
-/// and the checkbox, so the caller can wire the selection handlers.
-fn message_row(
-    message: &MessageHeader,
-    now: i64,
-    density: MessageListDensity,
-    selected: bool,
-    thread_expanded: bool,
-    selection_mode: bool,
-) -> Result<MessageRowParts> {
-    use MessageListDensity::{Compact, Cozy};
-    let seen = message.is_seen();
-    let is_thread_root = message.thread_reply_count > 0
-        || (message
-            .thread_root_key
-            .as_ref()
-            .is_some_and(|k| k == message.message_id.as_deref().unwrap_or("")));
-    let depth = message.thread_depth;
-
-    let (vertical_padding, horizontal_padding, spacing, show_snippet) = match density {
-        MessageListDensity::Comfortable => (8.0, 12.0, 3.0, true),
-        Cozy => (5.0, 10.0, 2.0, true),
-        Compact => (2.0, 8.0, 1.0, false),
-    };
-
-    let column = ui::stack(Orientation::Vertical, spacing)?;
-
-    // Leading column: an unread dot and initials avatar, matching the GTK
-    // row anatomy so both clients read the same way at a glance.
-    let content = ui::stack_sm(Orientation::Horizontal)?;
-    let leading = ui::stack_xs(Orientation::Horizontal)?;
-    ui::vertical_alignment_center(&leading)?;
-    let dot = ui::text("●")?;
-    ui::set_visible(&dot, !seen)?;
-    if let Ok(brush) = design_tokens::tokens().accent_brush() {
-        let _ = ui::set_foreground(&dot, &brush);
-    }
-    ui::append(&leading, &dot)?;
-    if density != MessageListDensity::Compact {
-        let raw = message
-            .from_name
-            .as_deref()
-            .filter(|name| !name.trim().is_empty())
-            .or(message.from_addr.as_deref())
-            .unwrap_or("?");
-        let initials: String = raw
-            .split_whitespace()
-            .take(2)
-            .filter_map(|part| part.chars().next())
-            .collect();
-        let avatar = ui::text(if initials.is_empty() { "?" } else { &initials })?;
-        avatar.SetFontWeight(design_tokens::tokens().semibold_weight())?;
-        ui::horizontal_alignment_center(&avatar)?;
-        let avatar_element: mailin_winui_sys::FrameworkElement = avatar.cast()?;
-        avatar_element.SetWidth(28.0)?;
-        if let Ok(brush) = design_tokens::tokens().accent_brush() {
-            let _ = ui::set_foreground(&avatar, &brush);
-        }
-        ui::append(&leading, &avatar)?;
-    }
-    ui::append(&content, &leading)?;
-
-    // Indent by depth for threaded view. `content` is a StackPanel, so it
-    // has no Padding property — set its Margin instead. Thickness is
-    // (left, top, right, bottom): horizontal padding (plus the thread indent)
-    // belongs on the sides, vertical padding above and below.
-    let indent = (depth as f64) * 20.0;
-    ui::margin(
-        &content,
-        horizontal_padding + indent,
-        vertical_padding,
-        horizontal_padding,
-        vertical_padding,
-    )?;
-
-    // Auto / star / auto ... columns: the sender consumes the spare width so
-    // the timestamp stays at the right edge, while optional badges occupy
-    // zero-width auto columns when absent.
-    let line = ui::grid_row(&[
-        (GridUnitType::Auto, 0.0),
-        (GridUnitType::Star, 1.0),
-        (GridUnitType::Auto, 0.0),
-        (GridUnitType::Auto, 0.0),
-        (GridUnitType::Auto, 0.0),
-        (GridUnitType::Auto, 0.0),
-    ])?;
-
-    // Thread expand/collapse control for thread roots. It is a real toggle
-    // (not a decorative glyph), so assistive technology reports its state.
-    let mut chevron_toggle: Option<ToggleButton> = None;
-    if is_thread_root {
-        let chevron = ToggleButton::new().context("could not create the thread toggle")?;
-        let content: windows_core::IInspectable =
-            ui::icon(design_tokens::glyph::CHEVRON_DOWN)?.cast()?;
-        chevron
-            .cast::<mailin_winui_sys::IContentControl>()
-            .context("could not cast the thread toggle")?
-            .SetContent(&content)?;
-        let toggle: IToggleButton = chevron.cast()?;
-        toggle.SetIsChecked(Some(thread_expanded))?;
-        AutomationProperties::SetName(
-            &chevron,
-            if thread_expanded {
-                "Collapse thread"
-            } else {
-                "Expand thread"
-            },
-        )?;
-        ui::append(&line, &chevron)?; // column 0
-        chevron_toggle = Some(chevron);
-    } else {
-        // Placeholder keeps the sender aligned with thread roots.
-        let spacer = ui::text("  ")?;
-        ui::append(&line, &spacer)?;
-    }
-
-    let sender = ui::text(&format::sender_label(message))?;
-    if !seen {
-        sender.SetFontWeight(mailin_winui_sys::FontWeight { weight: 600 })?;
-    }
-    ui::set_column(&sender, 1)?;
-    ui::append(&line, &sender)?;
-
-    // Reply count badge for thread roots
-    if is_thread_root && message.thread_reply_count > 0 {
-        let badge = ui::text(&format!(" ({})", message.thread_reply_count))?;
-        // The badge is a number in brackets; name it so it is announced as
-        // the reply count instead of a stray "(3)".
-        AutomationProperties::SetName(&badge, &format!("{} replies", message.thread_reply_count))?;
-        ui::set_column(&badge, 2)?;
-        ui::append(&line, &badge)?;
-    }
-
-    if message.is_flagged() {
-        // A star glyph is read aloud as "black star"; name it instead.
-        let star = ui::icon(design_tokens::glyph::STAR)?;
-        AutomationProperties::SetName(&star, "Starred")?;
-        ui::set_column(&star, 3)?;
-        ui::append(&line, &star)?;
-    }
-    if message.has_attachments {
-        let clip = ui::icon(design_tokens::glyph::ATTACH)?;
-        AutomationProperties::SetName(&clip, "Has attachments")?;
-        ui::set_column(&clip, 4)?;
-        ui::append(&line, &clip)?;
-    }
-    let timestamp = message.sent_at.unwrap_or(message.received_at);
-    let time = ui::text(&format::list_time(now, timestamp))?;
-    ui::set_column(&time, 5)?;
-    ui::append(&line, &time)?;
-    ui::append(&column, &line)?;
-
-    let subject = ui::text(&format::subject_label(message))?;
-    if !seen {
-        subject.SetFontWeight(mailin_winui_sys::FontWeight { weight: 600 })?;
-    }
-    ui::append(&column, &subject)?;
-
-    if show_snippet && let Some(snippet) = message.snippet.as_deref() {
-        let text = format::one_line(snippet, 140);
-        if !text.is_empty() {
-            ui::append(&column, &ui::text(&text)?)?;
-        }
-    }
-
-    ui::append(&content, &column)?;
-    let button = ui::content_button(
-        &content,
-        Some(&format!(
-            "{}{}{}{} — {}",
-            if seen { "" } else { "Unread. " },
-            if message.is_flagged() {
-                "Starred. "
-            } else {
-                ""
-            },
-            if message.has_attachments {
-                "Has attachments. "
-            } else {
-                ""
-            },
-            message.from_display(),
-            format::subject_label(message)
-        )),
-        None,
-    )?;
-    ui::padding(&button, 0.0, 0.0, 0.0, 0.0)?;
-
-    // The checkbox is a sibling of the content button rather than its child:
-    // ticking a box must not also open the message.
-    let checkbox = CheckBox::new().context("could not create a selection checkbox")?;
-    let toggle: IToggleButton = checkbox.cast()?;
-    toggle.SetIsChecked(Some(selected))?;
-    // The box only exists in the tab order while multi-select is active.
-    ui::set_visible(&checkbox, selection_mode)?;
-    let checkbox_element_for_tab: IUIElement = checkbox.cast()?;
-    checkbox_element_for_tab.SetIsTabStop(selection_mode)?;
-    // Accessible name for the checkbox (multi-select toggle)
-    AutomationProperties::SetName(&checkbox, "Select message")?;
-    let checkbox_element: FrameworkElement = checkbox.cast()?;
-    checkbox_element.SetVerticalAlignment(VerticalAlignment::Center)?;
-
-    // Quick-actions bar: hidden by default, revealed on hover.
-    let actions_bar = ui::stack(Orientation::Horizontal, 4.0)?;
-    ui::margin_all(&actions_bar, 4.0)?;
-    ui::set_visible(&actions_bar, false)?;
-
-    let row = Grid::new().context("could not create a message row")?;
-    ui::add_column(&row, GridUnitType::Auto, 0.0)?;
-    let _ = ui::star_column(&row)?;
-    ui::add_column(&row, GridUnitType::Auto, 0.0)?;
-    ui::set_column(&checkbox, 0)?;
-    ui::append(&row, &checkbox)?;
-    ui::set_column(&button, 1)?;
-    ui::append(&row, &button)?;
-    ui::set_column(&actions_bar, 2)?;
-    ui::append(&row, &actions_bar)?;
-    Ok((row, button, checkbox, Some(actions_bar), chevron_toggle))
-}
-
-fn outbox_entry_row(entry: &OutboxEntry, _now: i64) -> Result<Button> {
-    let column = ui::stack(Orientation::Vertical, 2.0)?;
-    ui::margin_all(&column, 6.0)?;
-
-    let line = ui::grid_row(&[(GridUnitType::Auto, 0.0), (GridUnitType::Star, 1.0)])?;
-
-    let state_text = entry.state.as_str().to_uppercase();
-    let state_label = ui::text(&state_text)?;
-    // Use the active palette: the hardcoded light colors were unreadable
-    // in the dark theme.
-    let colors = design_tokens::tokens().colors;
-    // Add color based on state
-    match entry.state {
-        OutboxState::Queued => state_label.SetForeground(&ui::solid_brush(colors.info)?)?,
-        OutboxState::Sending => state_label.SetForeground(&ui::solid_brush(colors.warning)?)?,
-        OutboxState::Failed => state_label.SetForeground(&ui::solid_brush(colors.error)?)?,
-        OutboxState::Sent => state_label.SetForeground(&ui::solid_brush(colors.success)?)?,
-    }
-    ui::append(&line, &state_label)?;
-
-    if let Some(error) = &entry.last_error {
-        let error_label = ui::text(&format!("— {}", error))?;
-        ui::set_column(&error_label, 1)?;
-        ui::append(&line, &error_label)?;
-    } else {
-        let attempts_label = ui::text(&format!("attempt {}/5", entry.attempts.saturating_add(1)))?;
-        ui::set_column(&attempts_label, 1)?;
-        ui::append(&line, &attempts_label)?;
-    }
-    ui::append(&column, &line)?;
-
-    // Parse envelope to show recipient
-    let subject = if let Ok(env) = serde_json::from_str::<OutgoingEnvelope>(&entry.envelope_json) {
-        let to = env.to.join(", ");
-        let cc = if env.cc.is_empty() {
-            String::new()
-        } else {
-            format!(" (Cc: {})", env.cc.join(", "))
-        };
-        format!("To: {}{}", to, cc)
-    } else {
-        "Unknown recipient".to_owned()
-    };
-    let subject_label = ui::text(&subject)?;
-    ui::append(&column, &subject_label)?;
-
-    let button = ui::content_button(&column, Some(&format!("Outbox entry: {}", subject)), None)?;
-    ui::padding(&button, 0.0, 0.0, 0.0, 0.0)?;
-    Ok(button)
-}
-
-/// The recipient of a queued message, used in the discard confirmation so
-/// the user can see which message is about to go.
-fn outbox_entry_recipient(entry: &OutboxEntry) -> String {
-    let Ok(env) = serde_json::from_str::<OutgoingEnvelope>(&entry.envelope_json) else {
-        return "an unknown recipient".to_owned();
-    };
-    let recipients = env
-        .recipients()
-        .into_iter()
-        .filter(|address| !address.trim().is_empty())
-        .collect::<Vec<_>>()
-        .join(", ");
-    if recipients.is_empty() {
-        "an unknown recipient".to_owned()
-    } else {
-        recipients
-    }
-}
-
-/// Build the keyboard shortcuts help dialog using XAML (ContentDialog for proper modality).
-fn build_shortcuts_window(xaml_root: &XamlRoot) -> Result<ContentDialog> {
-    let dialog = ContentDialog::new().context("could not create shortcuts dialog")?;
-    dialog.SetTitle(&ui::text("Keyboard Shortcuts")?)?;
-    dialog.SetPrimaryButtonText("Close")?;
-    dialog.SetDefaultButton(ContentDialogButton::Primary)?;
-    ui::set_xaml_root(&dialog, xaml_root)?;
-
-    // Build content from XAML
-    let content = ui::load::<StackPanel>(
-        r#"
-        <StackPanel xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" 
-                    Orientation="Vertical" Spacing="8" Margin="24,16,24,24">
-            <TextBlock Text="Mailin Keyboard Shortcuts" FontSize="18" FontWeight="SemiBold" Margin="0,0,0,8"/>
-            <StackPanel Orientation="Vertical" Spacing="4">
-                <Grid>
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto"/>
-                        <ColumnDefinition Width="24"/>
-                        <ColumnDefinition Width="*"/>
-                    </Grid.ColumnDefinitions>
-                    <TextBlock Grid.Column="0" Text="Ctrl+N" FontFamily="Consolas,Monospace" FontWeight="SemiBold"/>
-                    <TextBlock Grid.Column="2" Text="New message"/>
-                </Grid>
-                <Grid>
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto"/>
-                        <ColumnDefinition Width="24"/>
-                        <ColumnDefinition Width="*"/>
-                    </Grid.ColumnDefinitions>
-                    <TextBlock Grid.Column="0" Text="Ctrl+R" FontFamily="Consolas,Monospace" FontWeight="SemiBold"/>
-                    <TextBlock Grid.Column="2" Text="Reply to selected message"/>
-                </Grid>
-                <Grid>
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto"/>
-                        <ColumnDefinition Width="24"/>
-                        <ColumnDefinition Width="*"/>
-                    </Grid.ColumnDefinitions>
-                    <TextBlock Grid.Column="0" Text="Ctrl+Shift+R" FontFamily="Consolas,Monospace" FontWeight="SemiBold"/>
-                    <TextBlock Grid.Column="2" Text="Reply all"/>
-                </Grid>
-                <Grid>
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto"/>
-                        <ColumnDefinition Width="24"/>
-                        <ColumnDefinition Width="*"/>
-                    </Grid.ColumnDefinitions>
-                    <TextBlock Grid.Column="0" Text="Ctrl+Shift+F" FontFamily="Consolas,Monospace" FontWeight="SemiBold"/>
-                    <TextBlock Grid.Column="2" Text="Forward"/>
-                </Grid>
-                <Grid>
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto"/>
-                        <ColumnDefinition Width="24"/>
-                        <ColumnDefinition Width="*"/>
-                    </Grid.ColumnDefinitions>
-                    <TextBlock Grid.Column="0" Text="Ctrl+F" FontFamily="Consolas,Monospace" FontWeight="SemiBold"/>
-                    <TextBlock Grid.Column="2" Text="Search mail"/>
-                </Grid>
-                <Grid>
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto"/>
-                        <ColumnDefinition Width="24"/>
-                        <ColumnDefinition Width="*"/>
-                    </Grid.ColumnDefinitions>
-                    <TextBlock Grid.Column="0" Text="F5" FontFamily="Consolas,Monospace" FontWeight="SemiBold"/>
-                    <TextBlock Grid.Column="2" Text="Synchronize"/>
-                </Grid>
-                <Grid>
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto"/>
-                        <ColumnDefinition Width="24"/>
-                        <ColumnDefinition Width="*"/>
-                    </Grid.ColumnDefinitions>
-                    <TextBlock Grid.Column="0" Text="Ctrl+Shift+A" FontFamily="Consolas,Monospace" FontWeight="SemiBold"/>
-                    <TextBlock Grid.Column="2" Text="Add account"/>
-                </Grid>
-                <Grid>
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto"/>
-                        <ColumnDefinition Width="24"/>
-                        <ColumnDefinition Width="*"/>
-                    </Grid.ColumnDefinitions>
-                    <TextBlock Grid.Column="0" Text="Ctrl+Shift+P" FontFamily="Consolas,Monospace" FontWeight="SemiBold"/>
-                    <TextBlock Grid.Column="2" Text="Preferences"/>
-                </Grid>
-                <Grid>
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto"/>
-                        <ColumnDefinition Width="24"/>
-                        <ColumnDefinition Width="*"/>
-                    </Grid.ColumnDefinitions>
-                    <TextBlock Grid.Column="0" Text="Ctrl+Enter" FontFamily="Consolas,Monospace" FontWeight="SemiBold"/>
-                    <TextBlock Grid.Column="2" Text="Send message (in composer)"/>
-                </Grid>
-                <Grid>
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto"/>
-                        <ColumnDefinition Width="24"/>
-                        <ColumnDefinition Width="*"/>
-                    </Grid.ColumnDefinitions>
-                    <TextBlock Grid.Column="0" Text="↑ / ↓" FontFamily="Consolas,Monospace" FontWeight="SemiBold"/>
-                    <TextBlock Grid.Column="2" Text="Navigate message list"/>
-                </Grid>
-                <Grid>
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto"/>
-                        <ColumnDefinition Width="24"/>
-                        <ColumnDefinition Width="*"/>
-                    </Grid.ColumnDefinitions>
-                    <TextBlock Grid.Column="0" Text="Space" FontFamily="Consolas,Monospace" FontWeight="SemiBold"/>
-                    <TextBlock Grid.Column="2" Text="Tick or untick the focused message"/>
-                </Grid>
-                <Grid>
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto"/>
-                        <ColumnDefinition Width="24"/>
-                        <ColumnDefinition Width="*"/>
-                    </Grid.ColumnDefinitions>
-                    <TextBlock Grid.Column="0" Text="Ctrl+A" FontFamily="Consolas,Monospace" FontWeight="SemiBold"/>
-                    <TextBlock Grid.Column="2" Text="Select all messages"/>
-                </Grid>
-                <Grid>
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto"/>
-                        <ColumnDefinition Width="24"/>
-                        <ColumnDefinition Width="*"/>
-                    </Grid.ColumnDefinitions>
-                    <TextBlock Grid.Column="0" Text="Esc" FontFamily="Consolas,Monospace" FontWeight="SemiBold"/>
-                    <TextBlock Grid.Column="2" Text="Clear the selection"/>
-                </Grid>
-                <Grid>
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto"/>
-                        <ColumnDefinition Width="24"/>
-                        <ColumnDefinition Width="*"/>
-                    </Grid.ColumnDefinitions>
-                    <TextBlock Grid.Column="0" Text="Enter" FontFamily="Consolas,Monospace" FontWeight="SemiBold"/>
-                    <TextBlock Grid.Column="2" Text="Open selected message"/>
-                </Grid>
-                <Grid>
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto"/>
-                        <ColumnDefinition Width="24"/>
-                        <ColumnDefinition Width="*"/>
-                    </Grid.ColumnDefinitions>
-                    <TextBlock Grid.Column="0" Text="F1" FontFamily="Consolas,Monospace" FontWeight="SemiBold"/>
-                    <TextBlock Grid.Column="2" Text="Show this help"/>
-                </Grid>
-                <Grid>
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto"/>
-                        <ColumnDefinition Width="24"/>
-                        <ColumnDefinition Width="*"/>
-                    </Grid.ColumnDefinitions>
-                    <TextBlock Grid.Column="0" Text="F3" FontFamily="Consolas,Monospace" FontWeight="SemiBold"/>
-                    <TextBlock Grid.Column="2" Text="Find in message"/>
-                </Grid>
-                <Grid>
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto"/>
-                        <ColumnDefinition Width="24"/>
-                        <ColumnDefinition Width="*"/>
-                    </Grid.ColumnDefinitions>
-                    <TextBlock Grid.Column="0" Text="Delete" FontFamily="Consolas,Monospace" FontWeight="SemiBold"/>
-                    <TextBlock Grid.Column="2" Text="Move the focused message to Trash"/>
-                </Grid>
-                <Grid>
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto"/>
-                        <ColumnDefinition Width="24"/>
-                        <ColumnDefinition Width="*"/>
-                    </Grid.ColumnDefinitions>
-                    <TextBlock Grid.Column="0" Text="Ctrl+Del" FontFamily="Consolas,Monospace" FontWeight="SemiBold"/>
-                    <TextBlock Grid.Column="2" Text="Delete the focused message permanently"/>
-                </Grid>
-                <Grid>
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto"/>
-                        <ColumnDefinition Width="24"/>
-                        <ColumnDefinition Width="*"/>
-                    </Grid.ColumnDefinitions>
-                    <TextBlock Grid.Column="0" Text="Ctrl+M" FontFamily="Consolas,Monospace" FontWeight="SemiBold"/>
-                    <TextBlock Grid.Column="2" Text="Move the focused message to a folder"/>
-                </Grid>
-                <Grid>
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto"/>
-                        <ColumnDefinition Width="24"/>
-                        <ColumnDefinition Width="*"/>
-                    </Grid.ColumnDefinitions>
-                    <TextBlock Grid.Column="0" Text="Ctrl+Shift+E" FontFamily="Consolas,Monospace" FontWeight="SemiBold"/>
-                    <TextBlock Grid.Column="2" Text="Archive the focused message"/>
-                </Grid>
-                <Grid>
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto"/>
-                        <ColumnDefinition Width="24"/>
-                        <ColumnDefinition Width="*"/>
-                    </Grid.ColumnDefinitions>
-                    <TextBlock Grid.Column="0" Text="Ctrl+Shift+J" FontFamily="Consolas,Monospace" FontWeight="SemiBold"/>
-                    <TextBlock Grid.Column="2" Text="Mark the focused message as junk"/>
-                </Grid>
-                <Grid>
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto"/>
-                        <ColumnDefinition Width="24"/>
-                        <ColumnDefinition Width="*"/>
-                    </Grid.ColumnDefinitions>
-                    <TextBlock Grid.Column="0" Text="Ctrl+Shift+K" FontFamily="Consolas,Monospace" FontWeight="SemiBold"/>
-                    <TextBlock Grid.Column="2" Text="Move the focused message out of Junk"/>
-                </Grid>
-                <Grid>
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto"/>
-                        <ColumnDefinition Width="24"/>
-                        <ColumnDefinition Width="*"/>
-                    </Grid.ColumnDefinitions>
-                    <TextBlock Grid.Column="0" Text="Ctrl+Shift+N" FontFamily="Consolas,Monospace" FontWeight="SemiBold"/>
-                    <TextBlock Grid.Column="2" Text="New folder"/>
-                </Grid>
-                <TextBlock Text="Ctrl+Shift+P opens Preferences: this build has no Ctrl+, chord." FontSize="12" Opacity="0.7" TextWrapping="Wrap"/>
-                <TextBlock Text="Ctrl+/ is not available in this build." FontSize="12" Opacity="0.7" TextWrapping="Wrap"/>
-            </StackPanel>
-        </StackPanel>
-        "#,
-    )?;
-
-    // Give the content a floor so the shortcut list does not collapse.
-    ui::min_width(&content, 420.0)?;
-    ui::min_height(&content, 320.0)?;
-    ui::set_content(&dialog, &content)?;
-
-    Ok(dialog)
 }

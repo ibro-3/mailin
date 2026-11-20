@@ -10,10 +10,19 @@ Microsoft.UI.Xaml.DispatcherShutdownMode
 Microsoft.UI.Xaml.LaunchActivatedEventArgs
 Microsoft.UI.Xaml.Window
 Microsoft.UI.Xaml.IWindow
+// Window.SizeChanged args: the window-specific interface is empty; Size()
+// lives here. Without an explicit filter entry windows-bindgen emits an
+// empty vtable for dependency-only interfaces (see also ICoreWebView2Settings).
+Microsoft.UI.Xaml.WindowSizeChangedEventArgs
+Microsoft.UI.Xaml.IWindowSizeChangedEventArgs
 Microsoft.UI.Xaml.IWindowFactory
 Microsoft.UI.Xaml.IWindowStatics
 Microsoft.UI.Xaml.IWindow2
 Microsoft.UI.Xaml.UIElement
+// XamlRoot is pulled in as a dependency of IUIElement::XamlRoot(); without
+// an explicit entry its vtable is generated empty (no RasterizationScale).
+Microsoft.UI.Xaml.XamlRoot
+Microsoft.UI.Xaml.IXamlRoot
 Microsoft.UI.Xaml.FrameworkElement
 Microsoft.UI.Xaml.IFrameworkElement
 Microsoft.UI.Xaml.DependencyObject
@@ -108,6 +117,11 @@ Microsoft.Web.WebView2.Core.CoreWebView2WebMessageReceivedEventArgs
 Microsoft.Web.WebView2.Core.ICoreWebView2WebMessageReceivedEventArgs
 Microsoft.Web.WebView2.Core.CoreWebView2
 Microsoft.Web.WebView2.Core.ICoreWebView2
+// Reader/composer lockdown: IsScriptEnabled, AreDevToolsEnabled, … live on
+// the base settings interface. It must be filtered explicitly or bindgen
+// emits an empty vtable (dependency-only inclusion).
+Microsoft.Web.WebView2.Core.CoreWebView2Settings
+Microsoft.Web.WebView2.Core.ICoreWebView2Settings
 Windows.Foundation.TypedEventHandler
 Microsoft.UI.Xaml.Input.RightTappedRoutedEventArgs
 Microsoft.UI.Xaml.Controls.MenuFlyout

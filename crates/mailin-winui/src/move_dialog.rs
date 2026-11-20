@@ -16,7 +16,8 @@ use crate::ui;
 use crate::window::folder_title;
 
 /// Show the picker attached to `xaml_root`. `exclude` is the folder the
-/// messages are already in; the outbox (`FolderId::OUTBOX`) is never offered.
+/// messages are already in; virtual rows (Unified Inbox, Outbox) are never
+/// offered as destinations.
 pub fn show(
     xaml_root: &XamlRoot,
     events: &ui::Revokers,
@@ -24,10 +25,11 @@ pub fn show(
     exclude: Option<FolderId>,
     on_pick: impl Fn(FolderId) + 'static,
 ) -> Result<()> {
-    // Only real folders can be destinations.
+    // Only real folders can be destinations — virtual rows (Unified Inbox
+    // id 0, Outbox id -1) are never valid move targets.
     let candidates: Vec<Folder> = folders
         .iter()
-        .filter(|folder| folder.id.0 >= 0 && Some(folder.id) != exclude)
+        .filter(|folder| !folder.id.is_virtual_ui() && Some(folder.id) != exclude)
         .cloned()
         .collect();
 

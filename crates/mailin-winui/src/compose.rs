@@ -15,7 +15,6 @@ use anyhow::{Context, Result};
 use base64::Engine as _;
 use mailin_core::compose::{
     PgpOptions, new_draft_key, recipient_addresses, with_html_signature_prefix,
-    with_signature_prefix,
 };
 use mailin_core::html::sanitize_html;
 use mailin_core::{Account, AccountId, ComposeAttachment, MessageHeader, OutgoingMessage};
@@ -32,8 +31,8 @@ use crate::format;
 use crate::platform;
 use crate::ui;
 
-/// Maximum size of a single attached file.
-const MAX_ATTACHMENT_BYTES: u64 = 50 * 1024 * 1024;
+/// Maximum size of a single attached file, shared with the GTK client.
+const MAX_ATTACHMENT_BYTES: u64 = mailin_core::ui_constants::MAX_ATTACHMENT_BYTES;
 
 /// The callback that receives the captured editor content: the HTML body
 /// (when it was requested) and the plain-text body.
@@ -166,6 +165,11 @@ pub fn present(
     let pending_capture_clone = pending_capture.clone();
     let attachments_for_paste = attachments.clone();
     let mark_dirty_for_paste = Rc::clone(&mark_dirty);
+    // The watchdog is created with the capture machinery below; the bridge
+    // disarms it through this slot once a capture answers.
+    let capture_guard_slot: Rc<RefCell<Option<Rc<crate::webview::CaptureGuard>>>> =
+        Rc::new(RefCell::new(None));
+    let capture_guard_for_bridge = Rc::clone(&capture_guard_slot);
 
     let message_token = webview.WebMessageReceived(move |_sender, args| {
         // Try to get the message as string
@@ -244,6 +248,10 @@ pub fn present(
                                 let html = cap.html.take();
                                 let text = cap.text.take().unwrap_or_default();
                                 drop(cap);
+                                // The capture answered: stop the watchdog.
+                                if let Some(guard) = capture_guard_for_bridge.borrow().as_ref() {
+                                    guard.disarm();
+                                }
                                 if let Some(done) = done {
                                     done(html, text);
                                 }
@@ -365,8 +373,10 @@ pub fn present(
         initial_html
     );
 
-    // Load the editor HTML directly
-    let _ = webview.NavigateToString(&editor_html);
+    // The editor HTML is loaded by the WebView2 readiness gate below, after
+    // the window is activated and the CoreWebView2 environment exists.
+    // Navigating here (before activation) fails silently and leaves the
+    // editor — and every later Send/Save capture — dead.
 
     // ---------------------------------------------------------------- layout
     let root = Grid::new().context("could not create the compose layout")?;
@@ -484,7 +494,6 @@ pub fn present(
 
     // Toggle format popover
     let format_popover_for_toggle = format_popover.clone();
-    let format_btn_for_toggle = format_btn.clone();
     revokers.keep(ui::on_click(&format_btn, move || {
         // `Visibility` lives on `IUIElement`, one interface up from the
         // popover's primary interface.
@@ -496,7 +505,7 @@ pub fn present(
         let _ = ui::set_visible(&format_popover_for_toggle, !is_visible);
         // Position popover below the format button
         if !is_visible && let Ok(element) = format_popover_for_toggle.cast::<IFrameworkElement>() {
-            let _ = element.SetMargin(margin_for_popover(&format_btn_for_toggle));
+            let _ = element.SetMargin(POPOVER_MARGIN);
         }
     })?);
 
@@ -601,14 +610,68 @@ pub fn present(
         Some(Rc::clone(&mark_dirty)),
     );
 
+    // The editor answers captures only once its document has loaded. Until
+    // then Send/Save report "preparing" instead of starting a capture that
+    // could never complete; a failed initialization disables them outright.
+    let editor_ready = Rc::new(std::cell::Cell::new(false));
+    let editor_failed = Rc::new(std::cell::Cell::new(false));
+
+    // Watchdog: a capture whose answer never arrives is abandoned after a
+    // timeout, so a lost script response cannot wedge Send/Save forever.
+    let capture_guard = {
+        let pending_capture = pending_capture.clone();
+        let banner = error.clone();
+        let send_for_timeout = send.clone();
+        let save_for_timeout = save.clone();
+        Rc::new(crate::webview::CaptureGuard::new(move |request_id| {
+            let abandoned = {
+                let mut cap = pending_capture.borrow_mut();
+                if cap.on_done.is_some() && cap.request_id == request_id {
+                    cap.on_done = None;
+                    cap.html = None;
+                    cap.text = None;
+                    true
+                } else {
+                    false
+                }
+            };
+            if abandoned {
+                let _ = banner.SetText(
+                    "The editor did not respond in time. Try again, or close and reopen the composer.",
+                );
+                let _ = ui::set_visible(&banner, true);
+                let _ = ui::set_enabled(&send_for_timeout, true);
+                let _ = ui::set_enabled(&save_for_timeout, true);
+            }
+        })?)
+    };
+    // Publish the guard so the bridge handler can disarm it on completion.
+    *capture_guard_slot.borrow_mut() = Some(Rc::clone(&capture_guard));
+
     // Start an asynchronous content capture. The WebView answers every
     // `__mailinGetContent` request with a `contentResponse` message on this
     // (UI) thread, where the handler finalizes the outgoing message.
-    // Returns false when a capture is already in flight.
+    // Returns false when a capture is already in flight or the editor is
+    // not ready.
     let start_capture = {
         let webview = webview.clone();
         let pending_capture = pending_capture.clone();
+        let editor_ready = Rc::clone(&editor_ready);
+        let editor_failed = Rc::clone(&editor_failed);
+        let capture_guard = Rc::clone(&capture_guard);
+        let banner = error.clone();
         move |want_html: bool, on_done: CaptureDone| -> bool {
+            if editor_failed.get() {
+                let _ = banner
+                    .SetText("The message editor failed to load. Close this window and try again.");
+                let _ = ui::set_visible(&banner, true);
+                return false;
+            }
+            if !editor_ready.get() {
+                let _ = banner.SetText("The editor is still preparing — try again in a moment.");
+                let _ = ui::set_visible(&banner, true);
+                return false;
+            }
             let request_id = {
                 let mut cap = pending_capture.borrow_mut();
                 if cap.on_done.is_some() {
@@ -621,11 +684,27 @@ pub fn present(
                 cap.on_done = Some(on_done);
                 cap.request_id
             };
-            let _ =
-                webview.ExecuteScriptAsync(&format!("__mailinGetContent({request_id}, false);"));
-            if want_html {
-                let _ =
-                    webview.ExecuteScriptAsync(&format!("__mailinGetContent({request_id}, true);"));
+            capture_guard.arm(request_id);
+            if let Err(script_error) =
+                webview.ExecuteScriptAsync(&format!("__mailinGetContent({request_id}, false);"))
+            {
+                // The script never ran: abandon the capture immediately
+                // instead of waiting for the watchdog.
+                capture_guard.disarm();
+                pending_capture.borrow_mut().on_done = None;
+                let _ = banner.SetText(&format!("Could not read the editor: {script_error}"));
+                let _ = ui::set_visible(&banner, true);
+                return false;
+            }
+            if want_html
+                && let Err(script_error) =
+                    webview.ExecuteScriptAsync(&format!("__mailinGetContent({request_id}, true);"))
+            {
+                capture_guard.disarm();
+                pending_capture.borrow_mut().on_done = None;
+                let _ = banner.SetText(&format!("Could not read the editor: {script_error}"));
+                let _ = ui::set_visible(&banner, true);
+                return false;
             }
             true
         }
@@ -711,40 +790,63 @@ pub fn present(
                     attachments: snapshot,
                 };
 
-                match outgoing.build_draft() {
-                    Ok(_) => {
-                        app.engine.save_draft(account_id, outgoing);
-                        let _ = banner.SetText("Draft saved");
-                        let _ = ui::set_visible(&banner, true);
-                        // M4-E: the title drops the dirty marker once the
-                        // draft is stored — but only when nothing changed
-                        // meanwhile.
-                        if generation.load(Ordering::Relaxed) == captured {
-                            mark_clean();
+                // Building the draft MIME-encodes the body and base64s every
+                // attachment: run it on a worker (the GTK client does the
+                // same). The engine's save_draft is only a channel send, so
+                // it stays on the UI thread.
+                let app_for_done = Arc::clone(&app);
+                let banner_for_build = banner.clone();
+                crate::background::spawn_result(
+                    move || {
+                        outgoing
+                            .build_draft()
+                            .map(|_| outgoing)
+                            .map_err(|error| error.to_string())
+                    },
+                    move |result| match result {
+                        Ok(Ok(outgoing)) => {
+                            app_for_done.engine.save_draft(account_id, outgoing);
+                            let _ = banner.SetText("Draft saved");
+                            let _ = ui::set_visible(&banner, true);
+                            // M4-E: the title drops the dirty marker once the
+                            // draft is stored — but only when nothing changed
+                            // meanwhile.
+                            if generation.load(Ordering::Relaxed) == captured {
+                                mark_clean();
+                            }
+                            // A save requested by the closing confirmation
+                            // closes the window once the draft is stored.
+                            if close_after_save_for_done.replace(false) {
+                                allow_close_for_done.set(true);
+                                if let Ok(queue) = DispatcherQueue::GetForCurrentThread() {
+                                    let window = window_for_done.clone();
+                                    let handler =
+                                        mailin_winui_sys::DispatcherQueueHandler::new(move || {
+                                            let _ = window.Close();
+                                        });
+                                    let _ = queue.TryEnqueue(handler.to_ref());
+                                }
+                            }
                         }
-                    }
-                    Err(failure) => {
-                        dirty_for_done.store(true, Ordering::Relaxed);
-                        mark_dirty_for_done();
-                        let _ = banner.SetText(&format!("Could not save the draft: {failure}"));
-                        let _ = ui::set_visible(&banner, true);
-                    }
-                }
-                // A save that was requested by the closing confirmation closes
-                // the window once the draft is stored — or leaves it open when
-                // the save failed, so the message is never lost. Either way the
-                // close is enqueued on a fresh turn of the queue instead of
-                // running inside the capture callback.
-                if close_after_save_for_done.replace(false) {
-                    allow_close_for_done.set(true);
-                    if let Ok(queue) = DispatcherQueue::GetForCurrentThread() {
-                        let window = window_for_done.clone();
-                        let handler = mailin_winui_sys::DispatcherQueueHandler::new(move || {
-                            let _ = window.Close();
-                        });
-                        let _ = queue.TryEnqueue(handler.to_ref());
-                    }
-                }
+                        Ok(Err(failure)) => {
+                            dirty_for_done.store(true, Ordering::Relaxed);
+                            mark_dirty_for_done();
+                            let _ = banner.SetText(&format!("Could not save the draft: {failure}"));
+                            let _ = ui::set_visible(&banner, true);
+                            // A failed save must not close the window: the
+                            // message would be lost.
+                            close_after_save_for_done.set(false);
+                        }
+                        Err(failed) => {
+                            dirty_for_done.store(true, Ordering::Relaxed);
+                            mark_dirty_for_done();
+                            let _ = banner_for_build
+                                .SetText(&format!("Could not save the draft: {}", failed.message));
+                            let _ = ui::set_visible(&banner_for_build, true);
+                            close_after_save_for_done.set(false);
+                        }
+                    },
+                );
             });
             if !start_capture(want_html, on_done) {
                 // A capture is already in flight; restore the dirty marker so
@@ -907,33 +1009,57 @@ pub fn present(
                     attachments: snapshot,
                 };
 
-                match app.mailin.build_outgoing(&account_id, &outgoing, pgp) {
-                    Ok((raw, envelope)) => {
-                        match app.engine.queue_and_send(account_id, raw, envelope) {
-                            Ok(_) => {
-                                sent.store(true, Ordering::Relaxed);
-                                if let Ok(key) = draft_key.lock()
-                                    && !key.is_empty()
-                                {
-                                    app.engine.discard_draft(account_id, key.clone());
-                                }
-                                on_sent();
-                                let _ = window.Close();
+                // Building the message base64-encodes every attachment, the
+                // PGP step encrypts or signs it, and storing it writes the
+                // whole raw message to the outbox: all of that runs on a
+                // worker so the composer stays responsive (the GTK client
+                // does the same). The engine handle is not Send, so the
+                // worker queues through Mailin and the UI thread wakes the
+                // sender afterwards.
+                let mailin = Arc::clone(&app.mailin);
+                let app_for_done = Arc::clone(&app);
+                let draft_key_for_done = Arc::clone(&draft_key);
+                let on_sent_for_done = Arc::clone(&on_sent);
+                let window_for_done = window.clone();
+                crate::background::spawn_result(
+                    move || {
+                        let (raw, envelope) = mailin
+                            .build_outgoing(&account_id, &outgoing, pgp)
+                            .map_err(|error| error.to_string())?;
+                        let envelope_json =
+                            serde_json::to_string(&envelope).map_err(|error| error.to_string())?;
+                        mailin
+                            .queue_outgoing(&account_id, &raw, &envelope_json)
+                            .map_err(|error| error.to_string())
+                    },
+                    move |result| match result {
+                        Ok(Ok(_)) => {
+                            // The message is queued: wake the sender so it
+                            // does not wait for its next poll.
+                            app_for_done.engine.wake_outbox();
+                            sent.store(true, Ordering::Relaxed);
+                            if let Ok(key) = draft_key_for_done.lock()
+                                && !key.is_empty()
+                            {
+                                app_for_done.engine.discard_draft(account_id, key.clone());
                             }
-                            Err(failure) => {
-                                let _ = banner_for_done
-                                    .SetText(&format!("Could not queue the message: {failure}"));
-                                let _ = ui::set_visible(&banner_for_done, true);
-                                let _ = ui::set_enabled(&send_for_done, true);
-                            }
+                            on_sent_for_done();
+                            let _ = window_for_done.Close();
                         }
-                    }
-                    Err(failure) => {
-                        let _ = banner_for_done.SetText(&format!("Could not send: {failure}"));
-                        let _ = ui::set_visible(&banner_for_done, true);
-                        let _ = ui::set_enabled(&send_for_done, true);
-                    }
-                }
+                        Ok(Err(error)) => {
+                            let _ = banner_for_done
+                                .SetText(&format!("Could not queue the message: {error}"));
+                            let _ = ui::set_visible(&banner_for_done, true);
+                            let _ = ui::set_enabled(&send_for_done, true);
+                        }
+                        Err(failed) => {
+                            let _ = banner_for_done
+                                .SetText(&format!("Could not send: {}", failed.message));
+                            let _ = ui::set_visible(&banner_for_done, true);
+                            let _ = ui::set_enabled(&send_for_done, true);
+                        }
+                    },
+                );
             });
             if !start_capture_for_send(want_html, on_done) {
                 let _ = banner.SetText("Still finishing the previous capture — try again.");
@@ -966,7 +1092,7 @@ pub fn present(
         .CreateTimer()
         .context("could not create the draft auto-save timer")?;
     timer.SetInterval(windows_time::TimeSpan {
-        duration: 30 * 10_000_000,
+        duration: mailin_core::ui_constants::AUTOSAVE_SECS as i64 * 10_000_000,
     })?;
     timer.SetIsRepeating(true)?;
     let save_for_timer = Arc::clone(&save_draft);
@@ -1139,19 +1265,60 @@ pub fn present(
     })?;
     closed_revokers.keep(closed);
     window.Activate()?;
+
+    // Initialize the editor only after activation: the CoreWebView2
+    // environment needs the control in a live visual tree. The document is
+    // loaded in the readiness callback, and captures stay gated until then.
+    {
+        let webview_for_init = webview.clone();
+        let editor_ready_for_init = Rc::clone(&editor_ready);
+        let editor_failed_for_init = Rc::clone(&editor_failed);
+        let banner_for_ready = error.clone();
+        let editor_html_for_init = editor_html.clone();
+        let banner_for_failure = error.clone();
+        let send_for_failure = send.clone();
+        let save_for_failure = save.clone();
+        let editor_failed_for_failure = Rc::clone(&editor_failed);
+        crate::webview::start(
+            &webview,
+            move || {
+                match webview_for_init.NavigateToString(&editor_html_for_init) {
+                    Ok(()) => {
+                        editor_ready_for_init.set(true);
+                        let _ = ui::set_visible(&banner_for_ready, false);
+                    }
+                    Err(nav_error) => {
+                        // The document never loaded: captures must fail
+                        // fast instead of waiting for the watchdog.
+                        editor_failed_for_init.set(true);
+                        let _ = banner_for_ready
+                            .SetText(&format!("The message editor failed to load: {nav_error}"));
+                        let _ = ui::set_visible(&banner_for_ready, true);
+                    }
+                }
+            },
+            move |message| {
+                editor_failed_for_failure.set(true);
+                let _ = banner_for_failure.SetText(&format!(
+                    "The message editor could not start: {message}. \
+                     Check that the WebView2 runtime is installed."
+                ));
+                let _ = ui::set_visible(&banner_for_failure, true);
+                let _ = ui::set_enabled(&send_for_failure, false);
+                let _ = ui::set_enabled(&save_for_failure, false);
+            },
+        )?;
+    }
     Ok(window)
 }
 
-// Helper function to calculate margin for popover positioning
-fn margin_for_popover(_button: &mailin_winui_sys::Button) -> mailin_winui_sys::Thickness {
-    // Simple fixed margin for now
-    mailin_winui_sys::Thickness {
-        left: 0.0,
-        top: 40.0,
-        right: 0.0,
-        bottom: 0.0,
-    }
-}
+/// Margin that places the format popover below its button.
+const POPOVER_MARGIN: mailin_winui_sys::Thickness = mailin_winui_sys::Thickness {
+    left: 0.0,
+    top: 40.0,
+    right: 0.0,
+    bottom: 0.0,
+};
 
 fn rebuild_attachments(
     list: &StackPanel,
@@ -1237,16 +1404,13 @@ fn prune_unresolved_cid_images(
 }
 
 // ------------------------------------------------------------------ prefill
+//
+// The draft builders live in `mailin_core::prefill` (shared with the GTK
+// front-end); these wrappers only supply the WinUI date formatter.
 
 /// Build a reply draft for `message`.
 pub fn reply(account: &Account, message: &MessageHeader, body: Option<&str>) -> OutgoingMessage {
-    let recipients = message
-        .from_addr
-        .clone()
-        .into_iter()
-        .collect::<Vec<_>>()
-        .join(", ");
-    reply_with(account, message, body, recipients, String::new())
+    mailin_core::prefill::reply(account, message, body, format::full_date)
 }
 
 /// Reply to the sender and keep everybody else from the original message in
@@ -1256,139 +1420,13 @@ pub fn reply_all(
     message: &MessageHeader,
     body: Option<&str>,
 ) -> OutgoingMessage {
-    let recipients = message.from_addr.clone().into_iter().collect::<Vec<_>>();
-    let mut cc = Vec::new();
-    for list in [&message.to_addrs, &message.cc_addrs] {
-        if let Ok(addresses) = recipient_addresses(list) {
-            cc.extend(addresses);
-        }
-    }
-    let mut seen = Vec::new();
-    cc.retain(|address| {
-        let keep = !address.eq_ignore_ascii_case(&account.email)
-            && !recipients
-                .iter()
-                .any(|recipient| recipient.eq_ignore_ascii_case(address))
-            && !seen
-                .iter()
-                .any(|kept: &String| kept.eq_ignore_ascii_case(address));
-        if keep {
-            seen.push(address.clone());
-        }
-        keep
-    });
-    let to = recipients.join(", ");
-    reply_with(account, message, body, to, cc.join(", "))
-}
-
-fn reply_with(
-    account: &Account,
-    message: &MessageHeader,
-    body: Option<&str>,
-    to: String,
-    cc: String,
-) -> OutgoingMessage {
-    let mut references = Vec::new();
-    if let Some(root) = message.thread_key.clone() {
-        references.push(root);
-    }
-    if let Some(id) = message.message_id.clone() {
-        references.push(id);
-    }
-    OutgoingMessage {
-        from_name: account.display_name.clone(),
-        from_addr: account.email.clone(),
-        to,
-        cc,
-        bcc: String::new(),
-        subject: reply_subject(&message.subject),
-        body: with_signature_prefix(&account.signature, &quoted_reply(message, body)),
-        html_body: None,
-        in_reply_to: message.message_id.clone(),
-        references,
-        draft_key: None,
-        attachments: Vec::new(),
-    }
+    mailin_core::prefill::reply_all(account, message, body, format::full_date)
 }
 
 /// Build a forwarding draft with the original headers and body quoted below a
 /// separator.
 pub fn forward(account: &Account, message: &MessageHeader, body: Option<&str>) -> OutgoingMessage {
-    let timestamp = message.sent_at.unwrap_or(message.received_at);
-    let mut text = String::new();
-    text.push_str("\n\n---------- Forwarded message ----------\n");
-    text.push_str(&format!("From: {}\n", message.from_display()));
-    text.push_str(&format!("Date: {}\n", format::full_date(timestamp)));
-    text.push_str(&format!("Subject: {}\n", format::subject_label(message)));
-    if !message.to_addrs.is_empty() {
-        text.push_str(&format!("To: {}\n", message.to_addrs));
-    }
-    if !message.cc_addrs.is_empty() {
-        text.push_str(&format!("Cc: {}\n", message.cc_addrs));
-    }
-    text.push('\n');
-    match body {
-        Some(body) if !body.trim().is_empty() => text.push_str(body.trim_end()),
-        _ => text.push_str("(no text body)"),
-    }
-    OutgoingMessage {
-        from_name: account.display_name.clone(),
-        from_addr: account.email.clone(),
-        subject: forward_subject(&message.subject),
-        body: with_signature_prefix(&account.signature, &text),
-        references: Vec::new(),
-        ..OutgoingMessage::default()
-    }
-}
-
-fn reply_subject(subject: &str) -> String {
-    let subject = subject.trim();
-    if subject.to_ascii_lowercase().starts_with("re:") {
-        subject.to_owned()
-    } else if subject.is_empty() {
-        "Re:".to_owned()
-    } else {
-        format!("Re: {subject}")
-    }
-}
-
-fn forward_subject(subject: &str) -> String {
-    let subject = subject.trim();
-    if subject.to_ascii_lowercase().starts_with("fwd:")
-        || subject.to_ascii_lowercase().starts_with("fw:")
-    {
-        subject.to_owned()
-    } else if subject.is_empty() {
-        "Fwd:".to_owned()
-    } else {
-        format!("Fwd: {subject}")
-    }
-}
-
-fn quoted_reply(message: &MessageHeader, body: Option<&str>) -> String {
-    let timestamp = message.sent_at.unwrap_or(message.received_at);
-    let mut text = format!(
-        "\n\nOn {}, {} wrote:\n",
-        format::full_date(timestamp),
-        message.from_display()
-    );
-    let quoted = body
-        .map(|body| {
-            body.lines()
-                .map(|line| {
-                    let line = line.trim_end();
-                    if line.is_empty() {
-                        ">".to_owned()
-                    } else {
-                        format!("> {line}")
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
-        })
-        .unwrap_or_default();
-    text.push_str(&quoted);
-    text
+    mailin_core::prefill::forward(account, message, body, format::full_date)
 }
 
 /// Set up contact autocomplete for a recipient text box.

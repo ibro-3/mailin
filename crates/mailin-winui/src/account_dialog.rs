@@ -12,7 +12,6 @@ use mailin_core::autoconfig::{
 };
 use mailin_core::{
     Account, AccountId, AuthMethod, OAuth2Tokens, OAuthProvider, PendingAuthorization, Security,
-    ServerSettings,
 };
 use mailin_winui_sys::{
     AutomationProperties, ComboBox, Grid, IFrameworkElement, IListViewBase, IPanel, PasswordBox,
@@ -25,98 +24,23 @@ use crate::app::AppState;
 use crate::design_tokens;
 use crate::ui;
 
-/// Values read back from the form. Kept separate from the widgets so account
-/// construction can be unit tested.
-#[derive(Debug, Clone, PartialEq, Eq)]
+// The form values and validation live in `mailin_core::account_draft`
+// (shared with the GTK wizard). The WinUI poll field is raw text, so this
+// thin wrapper resolves it before delegating to the shared builder.
+use mailin_core::account_draft::{AccountDraft, ServerDraft};
+
 struct Draft {
-    display_name: String,
-    email: String,
-    password: String,
-    auth_method: AuthMethod,
-    oauth2: OAuth2Tokens,
-    imap: ServerDraft,
-    smtp: ServerDraft,
-    /// Sync settings carried from the edited account (a new account gets
-    /// the defaults); the poll override comes from the row below.
-    sync: mailin_core::AccountSyncSettings,
+    inner: AccountDraft,
     /// Raw poll interval from the row; "" or "0" means "use the global default".
     poll_interval_raw: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ServerDraft {
-    host: String,
-    port: String,
-    username: String,
-    security: Security,
-}
-
 impl Draft {
     fn build(&self, require_password: bool) -> std::result::Result<Account, String> {
-        if require_password {
-            match self.auth_method {
-                AuthMethod::Password if self.password.is_empty() => {
-                    return Err("Enter the account password.".to_owned());
-                }
-                AuthMethod::OAuth2 if self.oauth2.access_token.is_empty() => {
-                    return Err("Sign in with the provider to obtain an access token.".to_owned());
-                }
-                _ => {}
-            }
-        }
-
-        let email = self.email.trim();
-        let display_name = if self.display_name.trim().is_empty() {
-            email.split_once('@').map_or(email, |(local, _)| local)
-        } else {
-            self.display_name.trim()
-        };
-
-        let mut imap = self.imap.build(email, "IMAP")?;
-        let mut smtp = self.smtp.build(email, "SMTP")?;
-        if self.auth_method == AuthMethod::OAuth2 {
-            imap.auth_method = AuthMethod::OAuth2;
-            imap.oauth2 = self.oauth2.clone();
-            smtp.auth_method = AuthMethod::OAuth2;
-            smtp.oauth2 = self.oauth2.clone();
-        }
-        let poll = self.poll_interval_raw.trim();
-        let mut sync = self.sync.clone();
-        sync.poll_interval_secs = if poll.is_empty() || poll == "0" {
-            None
-        } else {
-            Some(
-                poll.parse::<u64>()
-                    .map_err(|_| "Poll interval must be a number of seconds.".to_owned())?,
-            )
-        };
-        let mut account = Account::new(display_name, email, imap, smtp);
-        account.sync = sync;
-        account.validate().map_err(|error| error.to_string())?;
-        Ok(account)
-    }
-}
-
-impl ServerDraft {
-    fn build(&self, email: &str, label: &str) -> std::result::Result<ServerSettings, String> {
-        let port = self
-            .port
-            .trim()
-            .parse::<u16>()
-            .map_err(|_| format!("{label} port must be a number between 1 and 65535."))?;
-        let username = if self.username.trim().is_empty() {
-            email
-        } else {
-            self.username.trim()
-        };
-        Ok(ServerSettings {
-            host: self.host.trim().to_owned(),
-            port,
-            security: self.security,
-            username: username.to_owned(),
-            auth_method: AuthMethod::Password,
-            oauth2: OAuth2Tokens::default(),
-        })
+        let mut inner = self.inner.clone();
+        inner.sync.poll_interval_secs =
+            mailin_core::account_draft::parse_poll_interval(&self.poll_interval_raw)?;
+        inner.build(require_password)
     }
 }
 
@@ -155,24 +79,26 @@ impl FormRows {
         oauth2.provider = provider_at(ui::selected_index(&self.oauth_provider));
         oauth2.client_id = ui::text_value(&self.oauth_client_id);
         Draft {
-            display_name: ui::text_value(&self.name),
-            email: ui::text_value(&self.email),
-            password: ui::password_value(&self.password),
-            auth_method: auth_at(ui::selected_index(&self.auth_method)),
-            oauth2,
-            imap: ServerDraft {
-                host: ui::text_value(&self.imap_host),
-                port: ui::text_value(&self.imap_port),
-                username: ui::text_value(&self.imap_user),
-                security: security_at(ui::selected_index(&self.imap_security)),
+            inner: AccountDraft {
+                display_name: ui::text_value(&self.name),
+                email: ui::text_value(&self.email),
+                password: ui::password_value(&self.password),
+                auth_method: auth_at(ui::selected_index(&self.auth_method)),
+                oauth2,
+                imap: ServerDraft {
+                    host: ui::text_value(&self.imap_host),
+                    port: ui::text_value(&self.imap_port),
+                    username: ui::text_value(&self.imap_user),
+                    security: security_at(ui::selected_index(&self.imap_security)),
+                },
+                smtp: ServerDraft {
+                    host: ui::text_value(&self.smtp_host),
+                    port: ui::text_value(&self.smtp_port),
+                    username: ui::text_value(&self.smtp_user),
+                    security: security_at(ui::selected_index(&self.smtp_security)),
+                },
+                sync: self.sync.clone(),
             },
-            smtp: ServerDraft {
-                host: ui::text_value(&self.smtp_host),
-                port: ui::text_value(&self.smtp_port),
-                username: ui::text_value(&self.smtp_user),
-                security: security_at(ui::selected_index(&self.smtp_security)),
-            },
-            sync: self.sync.clone(),
             poll_interval_raw: ui::text_value(&self.poll_interval),
         }
     }
@@ -304,8 +230,12 @@ pub fn present(
     let oauth_panel = ui::stack_sm(mailin_winui_sys::Orientation::Vertical)?;
     let oauth_provider = ui::combo(&provider_labels(), 0, Some("OAuth2 provider"))?;
     let oauth_client_id = ui::text_box("Client ID (from your provider)", Some("OAuth2 client ID"))?;
-    // Mailin has no shared OAuth client ID; explain this before Sign in is
-    // pressed rather than failing in the browser flow later.
+    // Pre-fill the bundled client ID when this build has one, so the happy
+    // path needs no setup. The field stays editable for BYO deployments.
+    let initial_client_id = provider_at(0).default_client_id();
+    let _ = oauth_client_id.SetText(&initial_client_id);
+    // Explain the client-ID situation before Sign in is pressed rather than
+    // failing in the browser flow later.
     let oauth_client_hint = ui::text(&provider_at(0).client_id_hint())?;
     let oauth_sign_in = ui::button(
         "Sign in with browser…",
@@ -791,7 +721,7 @@ pub fn present(
             let _ = ui::set_enabled(&oauth_sign_in, enabled);
         }
     })?);
-    let _ = ui::set_enabled(&oauth_sign_in, false);
+    let _ = ui::set_enabled(&oauth_sign_in, !initial_client_id.trim().is_empty());
 
     // M4-F: warn when encryption is disabled.
     revokers.keep(ui::on_selection_changed(&imap_security, {
@@ -1153,7 +1083,7 @@ pub fn present(
         let error = error.clone();
         move || {
             let draft = rows.draft();
-            let password = draft.password.clone();
+            let password = draft.inner.password.clone();
             // In edit mode, we don't require password for test if it's empty
             let require_password = mode == AccountDialogMode::Add;
             let account = match draft.build(require_password) {
@@ -1271,15 +1201,15 @@ pub fn present(
             // The primary action is on the first screen now, so validate the
             // address here instead of relying on a second step.
             if mode == AccountDialogMode::Add {
-                let email = draft.email.trim();
+                let email = draft.inner.email.trim();
                 if email.is_empty() || !email.contains('@') {
                     let _ = error.SetText("Enter a valid email address.");
                     let _ = ui::set_visible(&error, true);
                     return;
                 }
             }
-            let password = draft.password.clone();
-            let is_oauth = draft.auth_method == AuthMethod::OAuth2;
+            let password = draft.inner.password.clone();
+            let is_oauth = draft.inner.auth_method == AuthMethod::OAuth2;
             // In edit mode, we don't require password if it's empty (keep existing)
             let require_password = mode == AccountDialogMode::Add;
             let mut account = match draft.build(require_password) {
@@ -1590,24 +1520,26 @@ mod tests {
 
     fn sample() -> Draft {
         Draft {
-            display_name: String::new(),
-            email: "ada@example.com".into(),
-            password: "secret".into(),
-            auth_method: AuthMethod::Password,
-            oauth2: OAuth2Tokens::default(),
-            imap: ServerDraft {
-                host: "imap.example.com".into(),
-                port: "993".into(),
-                username: String::new(),
-                security: Security::Tls,
+            inner: AccountDraft {
+                display_name: String::new(),
+                email: "ada@example.com".into(),
+                password: "secret".into(),
+                auth_method: AuthMethod::Password,
+                oauth2: OAuth2Tokens::default(),
+                imap: ServerDraft {
+                    host: "imap.example.com".into(),
+                    port: "993".into(),
+                    username: String::new(),
+                    security: Security::Tls,
+                },
+                smtp: ServerDraft {
+                    host: "smtp.example.com".into(),
+                    port: "465".into(),
+                    username: String::new(),
+                    security: Security::Tls,
+                },
+                sync: mailin_core::AccountSyncSettings::default(),
             },
-            smtp: ServerDraft {
-                host: "smtp.example.com".into(),
-                port: "465".into(),
-                username: String::new(),
-                security: Security::Tls,
-            },
-            sync: mailin_core::AccountSyncSettings::default(),
             poll_interval_raw: String::new(),
         }
     }
@@ -1663,12 +1595,12 @@ mod tests {
     #[test]
     fn oauth2_requires_an_access_token() {
         let mut draft = sample();
-        draft.password.clear();
-        draft.auth_method = AuthMethod::OAuth2;
+        draft.inner.password.clear();
+        draft.inner.auth_method = AuthMethod::OAuth2;
         assert!(draft.build(true).is_err());
-        draft.oauth2.access_token = "token".into();
+        draft.inner.oauth2.access_token = "token".into();
         // An OAuth2 account also needs the client id the tokens belong to.
-        draft.oauth2.client_id = "client-id".into();
+        draft.inner.oauth2.client_id = "client-id".into();
         let account = draft.build(true).expect("OAuth2 draft");
         assert_eq!(account.imap.auth_method, AuthMethod::OAuth2);
         assert_eq!(account.smtp.auth_method, AuthMethod::OAuth2);
@@ -1686,14 +1618,14 @@ mod tests {
     #[test]
     fn missing_password_is_rejected() {
         let mut draft = sample();
-        draft.password.clear();
+        draft.inner.password.clear();
         assert!(draft.build(true).is_err());
     }
 
     #[test]
     fn edit_mode_allows_empty_password() {
         let mut draft = sample();
-        draft.password.clear();
+        draft.inner.password.clear();
         // In edit mode (require_password = false), empty password should be OK
         assert!(draft.build(false).is_ok());
     }
@@ -1701,11 +1633,11 @@ mod tests {
     #[test]
     fn invalid_port_and_host_are_rejected() {
         let mut draft = sample();
-        draft.imap.port = "nope".into();
+        draft.inner.imap.port = "nope".into();
         assert!(draft.build(true).is_err());
 
         let mut draft = sample();
-        draft.smtp.host = "  ".into();
+        draft.inner.smtp.host = "  ".into();
         assert!(draft.build(true).is_err());
     }
 

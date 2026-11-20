@@ -13,6 +13,11 @@ build = "build.rs"
 name = "mailin-winui"
 path = "src/main.rs"
 
+[features]
+default = []
+# Forwarded from the core: rules/CalDAV/Lua plugins have no shipped UI.
+experimental = ["mailin-core/experimental"]
+
 [target.'cfg(windows)'.dependencies]
 mailin-core.workspace = true
 mailin-winui-sys = { path = "../mailin-winui-sys" }
@@ -41,6 +46,7 @@ windows-sys = { version = "0.61", features = [
   "Win32_UI_WindowsAndMessaging",
 ] }
 windows-time = "0.100"
+windows-future = "0.100"
 base64 = "0.22"
 
 [dependencies]
@@ -57,3 +63,7 @@ missing_debug_implementations = "warn"
 dbg_macro = "deny"
 todo = "warn"
 unimplemented = "deny"
+# NOTE: discarded event registrations (EventRevoker is #[must_use]) are
+# rejected by `cargo xtask check-winui-events`, which runs in CI. The
+# crate-wide let_underscore_must_use lint is too noisy here because every
+# WinRT property setter is also #[must_use].

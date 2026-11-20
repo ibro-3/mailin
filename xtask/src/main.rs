@@ -42,6 +42,9 @@ fn run() -> Result<()> {
     };
     match command.as_str() {
         "check" => check(),
+        "check-experimental" => check_experimental(),
+        "check-winui-events" => check_winui_events(),
+        "bench-list" => bench_list(),
         "it-up" => compose_file(&["up", "-d", "--wait"], "docker-compose.it.yml"),
         "it-down" => compose_file(&["down", "-v"], "docker-compose.it.yml"),
         "it-logs" => compose_file(
@@ -75,6 +78,9 @@ fn usage() {
          \n\
          commands:\n\
            check           run fmt, clippy and tests exactly like CI does\n\
+           check-experimental  compile the optional rules/CalDAV/plugins feature\n\
+           check-winui-events  reject discarded WinUI event registrations\n\
+           bench-list      store paging/search benchmark at 10k and 50k messages\n\
            it-up           start the GreenMail IMAP/SMTP test server\n\
            it-down         stop the test server and drop its volumes\n\
            it-logs         show recent test server logs\n\
@@ -113,6 +119,7 @@ fn run_cargo(args: &[&str]) -> Result<()> {
 
 fn check() -> Result<()> {
     check_versions()?;
+    check_winui_events()?;
     run_cargo(&["fmt", "--all", "--", "--check"])?;
     run_cargo(&[
         "clippy",
@@ -123,6 +130,117 @@ fn check() -> Result<()> {
         "warnings",
     ])?;
     run_cargo(&["test", "--workspace", "--all-targets"])?;
+    Ok(())
+}
+
+/// Run the committed large-mailbox benchmark with its measurements visible.
+fn bench_list() -> Result<()> {
+    run_cargo(&[
+        "test",
+        "-p",
+        "mailin-core",
+        "--test",
+        "list_performance",
+        "--",
+        "--ignored",
+        "--nocapture",
+    ])
+}
+
+/// The experimental rules/CalDAV/plugins code is off in release builds, but
+/// it must still compile so it does not silently rot behind the feature flag.
+fn check_experimental() -> Result<()> {
+    run_cargo(&[
+        "check",
+        "--workspace",
+        "--all-targets",
+        "--features",
+        "experimental",
+    ])
+}
+
+/// Reject discarded WinUI event registrations.
+///
+/// `EventRevoker` is `#[must_use]`: it unsubscribes when dropped, so
+/// `let _ = dialog.PrimaryButtonClick(...)` silently disables the button.
+/// Five shipped features were dead this way before this gate existed. The
+/// crate-wide `let_underscore_must_use` clippy lint cannot be used because
+/// every WinRT property setter is also `#[must_use]`; this scan targets the
+/// event-registration methods only.
+fn check_winui_events() -> Result<()> {
+    // Method names that return an EventRevoker (or a token with the same
+    // drop-unsubscribes semantics) in the Windows App SDK projection.
+    const EVENT_METHODS: &[&str] = &[
+        "Activated",
+        "Checked",
+        "Click",
+        "Closed",
+        "Closing",
+        "ContentChanged",
+        "DragEnter",
+        "DragLeave",
+        "DragOver",
+        "Drop",
+        "GotFocus",
+        "Holding",
+        "KeyDown",
+        "KeyUp",
+        "LayoutUpdated",
+        "LostFocus",
+        "NavigationStarting",
+        "NewWindowRequested",
+        "Opening",
+        "PointerEntered",
+        "PointerExited",
+        "PointerPressed",
+        "PointerReleased",
+        "PrimaryButtonClick",
+        "RightTapped",
+        "SecondaryButtonClick",
+        "SelectionChanged",
+        "SizeChanged",
+        "TextChanged",
+        "Tick",
+        "Toggled",
+        "Unchecked",
+        "ViewChanged",
+        "WebMessageReceived",
+    ];
+    let dir = repo_root()?.join("crates/mailin-winui/src");
+    let mut problems = Vec::new();
+    let mut entries: Vec<_> = fs::read_dir(&dir)
+        .with_context(|| format!("could not read {}", dir.display()))?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| path.extension().is_some_and(|ext| ext == "rs"))
+        .collect();
+    entries.sort();
+    for path in entries {
+        let source = fs::read_to_string(&path)
+            .with_context(|| format!("could not read {}", path.display()))?;
+        for (index, line) in source.lines().enumerate() {
+            let trimmed = line.trim_start();
+            let Some(rest) = trimmed.strip_prefix("let _ =") else {
+                continue;
+            };
+            // Only a direct method call on the same line is flagged; the
+            // registration must be bound (`if let Ok(revoker) = …` /
+            // `let revoker = …`) and kept in a ui::Revokers set.
+            if EVENT_METHODS
+                .iter()
+                .any(|method| rest.contains(&format!(".{method}(")))
+            {
+                problems.push(format!("{}:{}", path.display(), index + 1));
+            }
+        }
+    }
+    if !problems.is_empty() {
+        bail!(
+            "discarded WinUI event registration(s) — the EventRevoker unsubscribes \
+             on drop, so the handler is dead. Bind the revoker and keep it in a \
+             ui::Revokers set:\n- {}",
+            problems.join("\n- ")
+        );
+    }
     Ok(())
 }
 

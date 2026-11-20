@@ -503,6 +503,13 @@ pub fn combo(labels: &[&str], selected: usize, accessible_name: Option<&str>) ->
 }
 
 /// Read the selected index of a selector.
+/// The selected index of a selector, or **0 when nothing is selected**.
+///
+/// WinRT reports "no selection" as -1; this helper collapses it to 0 so
+/// callers can treat it as "the first item". Callers that must distinguish
+/// "no selection" from "first item" (action dispatchers, history pickers)
+/// rely on index 0 being a placeholder/no-op row — keep that convention
+/// when adding new selectors, or read `SelectedIndex()` directly.
 pub fn selected_index(selector: &impl Interface) -> usize {
     selector
         .cast::<ISelector>()

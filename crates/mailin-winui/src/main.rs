@@ -11,6 +11,8 @@ mod account_dialog;
 #[cfg(windows)]
 mod app;
 #[cfg(windows)]
+mod background;
+#[cfg(windows)]
 mod bootstrap;
 #[cfg(windows)]
 mod compose;
@@ -30,6 +32,8 @@ mod preferences;
 mod recovery;
 #[cfg(windows)]
 mod ui;
+#[cfg(windows)]
+mod webview;
 #[cfg(windows)]
 mod window;
 

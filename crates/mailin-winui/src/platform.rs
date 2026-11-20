@@ -24,9 +24,9 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-/// Maximum size of a single attached file. The same limit is enforced by the
-/// GTK client and keeps the SQLite outbox and SMTP submission sane.
-pub const MAX_ATTACHMENT_BYTES: u64 = 50 * 1024 * 1024;
+/// Maximum size of a single attached file, shared with the GTK client via
+/// `mailin_core::ui_constants`; keeps the SQLite outbox and SMTP submission sane.
+pub const MAX_ATTACHMENT_BYTES: u64 = mailin_core::ui_constants::MAX_ATTACHMENT_BYTES;
 
 /// Show the common open dialog. Returns an empty list when the user cancels.
 pub fn pick_files(title: &str) -> Vec<PathBuf> {
