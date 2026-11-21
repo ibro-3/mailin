@@ -527,16 +527,16 @@ pub fn validate_recipient_field(textbox: &TextBox) -> bool {
             true
         }
         Err(error) => {
-            if let Ok(control) = textbox.cast::<IControl>() {
-                if let Ok(brush) = solid_brush(design_tokens::tokens().colors.error) {
-                    let _ = control.SetBorderBrush(&brush);
-                    let _ = control.SetBorderThickness(Thickness {
-                        left: 1.0,
-                        top: 1.0,
-                        right: 1.0,
-                        bottom: 1.0,
-                    });
-                }
+            if let Ok(control) = textbox.cast::<IControl>()
+                && let Ok(brush) = solid_brush(design_tokens::tokens().colors.error)
+            {
+                let _ = control.SetBorderBrush(&brush);
+                let _ = control.SetBorderThickness(Thickness {
+                    left: 1.0,
+                    top: 1.0,
+                    right: 1.0,
+                    bottom: 1.0,
+                });
             }
             let _ = set_tooltip(textbox, &error.to_string());
             false
