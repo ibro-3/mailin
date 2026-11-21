@@ -425,7 +425,7 @@ pub fn present(
     let save = ui::button(
         "Save draft",
         Some("Save draft"),
-        Some("Save draft (auto-saves every 30 seconds)"),
+        Some("Save draft (Ctrl+S, auto-saves every 30 seconds)"),
     )?;
     let send = ui::button("Send", Some("Send"), Some("Send message (Ctrl+Enter)"))?;
     ui::append(&header, &attach)?;
@@ -1090,6 +1090,17 @@ pub fn present(
         send_action();
     })?);
     ui::add_keyboard_accelerator(&window_element, &accelerator)?;
+
+    // Ctrl+S saves the draft (parity with the GTK composer).
+    let save_accelerator = mailin_winui_sys::KeyboardAccelerator::new()
+        .context("could not create the save accelerator")?;
+    save_accelerator.SetKey(mailin_winui_sys::VirtualKey::S)?;
+    save_accelerator.SetModifiers(mailin_winui_sys::VirtualKeyModifiers::Control)?;
+    let save_for_shortcut = Arc::clone(&save_draft);
+    revokers.keep(save_accelerator.Invoked(move |_, _| {
+        save_for_shortcut(true);
+    })?);
+    ui::add_keyboard_accelerator(&window_element, &save_accelerator)?;
 
     // Auto-save every 30 seconds while the composer is open.
     let queue =

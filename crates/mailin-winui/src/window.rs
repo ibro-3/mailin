@@ -1368,6 +1368,22 @@ fn connect(this: &Rc<MainWindow>) -> Result<()> {
                         this.select_next_message();
                         true
                     }
+                    VirtualKey::Home => {
+                        this.select_first_message();
+                        true
+                    }
+                    VirtualKey::End => {
+                        this.select_last_message();
+                        true
+                    }
+                    VirtualKey::PageUp => {
+                        this.select_page_up();
+                        true
+                    }
+                    VirtualKey::PageDown => {
+                        this.select_page_down();
+                        true
+                    }
                     VirtualKey::Space => {
                         this.toggle_current_selection();
                         true
@@ -2636,6 +2652,21 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
                 }
             }
         })?);
+    // Ctrl+/ also opens the shortcuts help (OEM question key = 191), matching
+    // the GTK alternate chord.
+    this.events.keep(add_accelerator(
+        &root,
+        VirtualKey(191),
+        Some(VirtualKeyModifiers::Control),
+        {
+            let this = Rc::downgrade(&this);
+            move || {
+                if let Some(this) = this.upgrade() {
+                    this.show_shortcuts_help();
+                }
+            }
+        },
+    )?);
     // Bulk-selection shortcuts live on the message list itself rather than
     // the window: scoping them to the pane keeps Ctrl+A working as
     // "select all text" inside the search box and keeps Escape available to
@@ -2768,9 +2799,8 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
         let this = Rc::clone(&this);
         move || this.hide_find_bar()
     })?);
-    // Enter finds the next match, Escape closes the bar. (The projection
-    // exposes no key modifiers, so Shift+Enter cannot be distinguished
-    // here; the "Previous" button walks backwards.)
+    // Enter finds the next match, Escape closes the bar. Shift+Enter walks
+    // backwards via a scoped accelerator (SetModifiers distinguishes it).
     this.events
         .keep(this.widgets.find_entry.cast::<IUIElement>()?.KeyDown({
             let this = Rc::downgrade(&this);
@@ -2797,6 +2827,21 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
                 let _ = args.SetHandled(true);
             }
         })?);
+    // Shift+Enter finds the previous match, scoped to the find entry so it
+    // does not interfere with Enter-to-send elsewhere.
+    this.events.keep(add_accelerator(
+        &this.widgets.find_entry,
+        VirtualKey::Enter,
+        Some(VirtualKeyModifiers::Shift),
+        {
+            let this = Rc::downgrade(&this);
+            move || {
+                if let Some(this) = this.upgrade() {
+                    this.find_step(-1);
+                }
+            }
+        },
+    )?);
     // The reader reports the match count back over the WebView bridge.
     {
         let find_status = this.widgets.find_status.clone();
@@ -2847,9 +2892,8 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
                 }
             }
         })?);
-    // This projection exposes no OEM punctuation keys (no `OemComma`/
-    // `OemQuestion`), so preferences uses a letter chord instead of the
-    // Windows-native `Ctrl+,`.
+    // Ctrl+Shift+N creates a new folder. (Ctrl+, opens Preferences above;
+    // VirtualKey is a newtype over i32, so OEM punctuation keys are usable.)
     this.events.keep(add_accelerator(
         &root,
         VirtualKey::N,
@@ -2867,6 +2911,22 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
         &root,
         VirtualKey::P,
         Some(VirtualKeyModifiers::Control | VirtualKeyModifiers::Shift),
+        {
+            let this = Rc::downgrade(&this);
+            move || {
+                if let Some(this) = this.upgrade() {
+                    this.show_preferences();
+                }
+            }
+        },
+    )?);
+    // Ctrl+, opens Preferences, the Windows-native chord. VirtualKey is a
+    // newtype over i32, so the OEM comma key (188) is expressible even though
+    // the projection names no OemComma constant.
+    this.events.keep(add_accelerator(
+        &root,
+        VirtualKey(188),
+        Some(VirtualKeyModifiers::Control),
         {
             let this = Rc::downgrade(&this);
             move || {

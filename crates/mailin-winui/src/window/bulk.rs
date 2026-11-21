@@ -338,6 +338,26 @@ impl MainWindow {
         self.move_focus(1);
     }
 
+    /// Move the cursor to the first message (Home).
+    pub(super) fn select_first_message(&self) {
+        self.move_focus(i64::MIN / 2);
+    }
+
+    /// Move the cursor to the last message (End).
+    pub(super) fn select_last_message(&self) {
+        self.move_focus(i64::MAX / 2);
+    }
+
+    /// Move the cursor up one page (PageUp).
+    pub(super) fn select_page_up(&self) {
+        self.move_focus(-10);
+    }
+
+    /// Move the cursor down one page (PageDown).
+    pub(super) fn select_page_down(&self) {
+        self.move_focus(10);
+    }
+
     /// Toggle selection of the currently focused message (Space).
     pub(super) fn toggle_current_selection(&self) {
         // Resolve the cursor row first and drop the state guard before the

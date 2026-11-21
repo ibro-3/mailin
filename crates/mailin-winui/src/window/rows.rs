@@ -576,7 +576,7 @@ const SHORTCUT_HELP: &[ShortcutHelpEntry] = &[
         description: "New folder",
     },
     ShortcutHelpEntry {
-        keys: "Ctrl+Shift+P",
+        keys: "Ctrl+, / Ctrl+Shift+P",
         description: "Preferences",
     },
     ShortcutHelpEntry {
@@ -608,8 +608,24 @@ const SHORTCUT_HELP: &[ShortcutHelpEntry] = &[
         description: "Send message (in composer)",
     },
     ShortcutHelpEntry {
+        keys: "Ctrl+S",
+        description: "Save draft (in composer)",
+    },
+    ShortcutHelpEntry {
+        keys: "Shift+Enter",
+        description: "Find previous match (in the find bar)",
+    },
+    ShortcutHelpEntry {
         keys: "↑ / ↓",
         description: "Navigate message list",
+    },
+    ShortcutHelpEntry {
+        keys: "Home / End",
+        description: "Jump to the first / last message",
+    },
+    ShortcutHelpEntry {
+        keys: "PgUp / PgDn",
+        description: "Move the cursor by a page",
     },
     ShortcutHelpEntry {
         keys: "Space",
@@ -628,7 +644,7 @@ const SHORTCUT_HELP: &[ShortcutHelpEntry] = &[
         description: "Open selected message",
     },
     ShortcutHelpEntry {
-        keys: "F1",
+        keys: "F1 / Ctrl+/",
         description: "Show this help",
     },
 ];
@@ -663,8 +679,6 @@ pub(super) fn build_shortcuts_window(xaml_root: &XamlRoot) -> Result<ContentDial
                     Orientation="Vertical" Spacing="8" Margin="24,16,24,24">
             <StackPanel Orientation="Vertical" Spacing="4">
                 {rows}
-                <TextBlock Text="Ctrl+Shift+P opens Preferences: this build has no Ctrl+, chord." FontSize="12" Opacity="0.7" TextWrapping="Wrap"/>
-                <TextBlock Text="Ctrl+/ is not available in this build." FontSize="12" Opacity="0.7" TextWrapping="Wrap"/>
             </StackPanel>
         </StackPanel>"#
     ))?;
