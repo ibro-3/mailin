@@ -208,6 +208,9 @@ struct Widgets {
     outbox_edit_button: Button,
     /// Sync status indicator (colored dot + text)
     sync_status: TextBlock,
+    /// Persistent live region mirroring the sync status so it is announced
+    /// even when the visible chip is hidden in compact mode (11.4).
+    sync_status_live: TextBlock,
     /// Indeterminate progress ring shown while any account syncs.
     sync_ring: mailin_winui_sys::ProgressRing,
     /// Undo banner for move operations (shown for 5 seconds after a move)
@@ -1696,6 +1699,19 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
         &sync_status,
         mailin_winui_sys::AutomationLiveSetting::Polite,
     )?;
+    // A persistent live region mirrors the sync status: the visible chip is
+    // hidden in compact mode, but this 1px element stays in the accessibility
+    // tree so the status is still announced (11.4).
+    let sync_status_live = ui::text("")?;
+    AutomationProperties::SetLiveSetting(
+        &sync_status_live,
+        mailin_winui_sys::AutomationLiveSetting::Polite,
+    )?;
+    let sync_live_element: mailin_winui_sys::FrameworkElement = sync_status_live.cast()?;
+    sync_live_element.SetWidth(1.0)?;
+    sync_live_element.SetHeight(1.0)?;
+    let sync_live_ui: mailin_winui_sys::UIElement = sync_status_live.cast()?;
+    sync_live_ui.SetOpacity(0.0)?;
     // Indeterminate progress while any account syncs — a visual cue the old
     // text-only chip lacked (P1-W4 / 11.2).
     let sync_ring =
@@ -1720,6 +1736,7 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
     ui::append(&toolbar_commands, &compose)?;
     ui::append(&toolbar_commands, &sync)?;
     ui::append(&toolbar_commands, &sync_status)?;
+    ui::append(&toolbar_commands, &sync_status_live)?;
     ui::append(&toolbar_commands, &sync_ring)?;
     ui::set_column(&toolbar_commands, 0)?;
     ui::append(&toolbar, &toolbar_commands)?;
@@ -2092,6 +2109,11 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
     let find_next = ui::button("Next", Some("Next match"), Some("Find the next match"))?;
     let find_status = ui::text("")?;
     ui::min_width(&find_status, 90.0)?;
+    // Announce the match count ("N of M") as it changes (4.8).
+    AutomationProperties::SetLiveSetting(
+        &find_status,
+        mailin_winui_sys::AutomationLiveSetting::Polite,
+    )?;
     let find_close = ui::button("Close", Some("Close find bar"), Some("Close the find bar"))?;
     ui::append(&find_bar, &find_entry)?;
     ui::append(&find_bar, &find_prev)?;
@@ -2202,9 +2224,9 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
         compact_for_size.set(compact);
 
         // Compact toolbar: the account picker moves to the folder pane, the
-        // status text is hidden (its live region remains on the title), and
-        // the search box shrinks. This keeps the bar usable at 640 px and
-        // 200% text scaling without clipping.
+        // status chip is hidden (a persistent 1px live region keeps announcing
+        // the sync status), and the search box shrinks. This keeps the bar
+        // usable at 640 px and 200% text scaling without clipping.
         let show_account_chrome = has_accounts_for_size.get();
         let _ = ui::set_visible(&account_combo_for_size, show_account_chrome && !compact);
         let _ = ui::set_visible(&sync_status_for_size, show_account_chrome && !compact);
@@ -2428,6 +2450,7 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
             outbox_discard_button,
             outbox_edit_button,
             sync_status,
+            sync_status_live,
             sync_ring,
             undo_banner,
             undo_button,

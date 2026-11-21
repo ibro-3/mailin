@@ -341,6 +341,9 @@ impl MainWindow {
             let _ = self.widgets.sync_status.SetForeground(&brush);
         }
         let _ = AutomationProperties::SetHelpText(&self.widgets.sync_status, &detail_summary);
+        // Mirror the full status to the persistent live region so it is
+        // announced even when the visible chip is hidden in compact mode.
+        let _ = self.widgets.sync_status_live.SetText(&detail_summary);
         // Spin the progress ring while any account is syncing. It stays hidden
         // in compact mode (the size handler owns visibility there).
         let syncing_now = !syncing.is_empty();
