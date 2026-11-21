@@ -112,6 +112,7 @@ impl MainWindow {
                 .nav_stack
                 .push(NavTarget::MessageReader);
             self.widgets.list_pane.set_visible(false);
+            self.widgets.reader_stack.set_visible(true);
             let back_button = &self.widgets.back_button;
             back_button.set_visible(true);
         }
@@ -1365,6 +1366,12 @@ impl MainWindow {
         self.selection.borrow_mut().nav_stack.clear();
         self.widgets.list_pane.set_visible(true);
         self.widgets.back_button.set_visible(false);
+        // On mobile the reader shares the pane with the list: hide it and
+        // return it to its empty state so re-opening a message is clean.
+        if self.selection.borrow().is_mobile {
+            self.widgets.reader_stack.set_visible(false);
+            self.widgets.reader_stack.set_visible_child_name("empty");
+        }
     }
 
     /// Ask for confirmation before a destructive action, then run it.

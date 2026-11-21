@@ -400,6 +400,10 @@ fn install_css() {
          }\
          .sync-status-error {\
            color: @error_color;\
+         }\
+         progressbar.mailin-skeleton {\
+           min-width: 48px;\
+           min-height: 10px;\
          }",
     );
     gtk::style_context_add_provider_for_display(

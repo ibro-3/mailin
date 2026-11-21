@@ -1042,12 +1042,16 @@ pub(super) fn skeleton_body() -> gtk::Widget {
     let box_ = gtk::Box::new(gtk::Orientation::Vertical, 12);
     box_.set_margin_top(18);
     box_.set_margin_bottom(18);
-    for width in [540, 620, 470, 580, 320] {
-        // A determinate, textless progress bar renders as a soft filled line.
+    box_.set_hexpand(true);
+    // Bars fill the reader width and never force a minimum: fixed 620px bars
+    // overflowed the 360px-minimum reader (R4 / P1-G3). The mailin-skeleton
+    // CSS class (registered app-wide) keeps them from collapsing to nothing.
+    for _ in 0..5 {
         let bar = gtk::ProgressBar::new();
         bar.set_fraction(1.0);
-        bar.set_halign(gtk::Align::Start);
-        bar.set_size_request(width, 10);
+        bar.add_css_class("mailin-skeleton");
+        bar.set_hexpand(true);
+        bar.set_halign(gtk::Align::Fill);
         box_.append(&bar);
     }
     box_.upcast()

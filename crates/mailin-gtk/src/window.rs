@@ -1417,6 +1417,22 @@ impl MainWindow {
                 if is_mobile {
                     this.widgets.split.set_collapsed(true);
                     this.widgets.split.set_show_sidebar(false);
+                    // Single-pane: the fixed 300/360 pane minimums would clip
+                    // at the 640px window minimum, so drop them and let the
+                    // visible pane take the full width (P1-G3).
+                    this.widgets.list_pane.set_size_request(-1, -1);
+                    this.widgets.reader_stack.set_size_request(-1, -1);
+                    this.widgets.paned.set_shrink_start_child(true);
+                    this.widgets.paned.set_shrink_end_child(true);
+                    // Show the reader only while a message is open; otherwise
+                    // the list owns the pane.
+                    let reading = matches!(
+                        this.selection.borrow().nav_stack.last(),
+                        Some(NavTarget::MessageReader)
+                    );
+                    this.widgets.list_pane.set_visible(!reading);
+                    this.widgets.reader_stack.set_visible(reading);
+                    this.widgets.back_button.set_visible(reading);
                 } else {
                     this.widgets.split.set_collapsed(false);
                     this.widgets.split.set_show_sidebar(true);
@@ -1427,6 +1443,12 @@ impl MainWindow {
                         this.widgets.split.set_min_sidebar_width(220.0);
                         this.widgets.split.set_max_sidebar_width(320.0);
                     }
+                    // Restore the side-by-side minimums and show both panes.
+                    this.widgets.list_pane.set_size_request(300, -1);
+                    this.widgets.reader_stack.set_size_request(360, -1);
+                    this.widgets.paned.set_shrink_start_child(false);
+                    this.widgets.paned.set_shrink_end_child(false);
+                    this.widgets.reader_stack.set_visible(true);
                     this.reset_mobile_nav();
                 }
             }
@@ -1678,6 +1700,13 @@ impl MainWindow {
                     // Back to the list: show it, hide the back button
                     this.widgets.list_pane.set_visible(true);
                     this.widgets.back_button.set_visible(false);
+                    drop(selection);
+                    // On mobile the reader shares the pane: hide it and reset
+                    // to its empty state (P1-G3).
+                    if this.selection.borrow().is_mobile {
+                        this.widgets.reader_stack.set_visible(false);
+                        this.widgets.reader_stack.set_visible_child_name("empty");
+                    }
                 }
             }
         });
