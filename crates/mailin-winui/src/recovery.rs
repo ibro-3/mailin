@@ -96,6 +96,7 @@ pub fn present(
     let window = Window::new().context("could not create the recovery window")?;
     window.SetTitle("Mailin — Recovery")?;
     window.SetContent(&root)?;
+    crate::platform::apply_window_icon(&window);
 
     {
         let state = Arc::clone(&state);

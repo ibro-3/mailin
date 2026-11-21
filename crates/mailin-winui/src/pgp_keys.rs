@@ -24,7 +24,7 @@ pub fn present(app: Arc<AppState>, account: AccountId, account_email: String) ->
     let header = ui::stack_sm(Orientation::Horizontal)?;
     ui::margin_horizontal(&header, 16.0)?;
     ui::margin_vertical(&header, 8.0)?;
-    let title = ui::heading2(&format!("PGP Keys — {account_email}"))?;
+    let title = ui::heading2(&format!("PGP keys — {account_email}"))?;
     ui::stretch_horizontal(&title)?;
     ui::append(&header, &title)?;
     let import = ui::button(
@@ -57,8 +57,9 @@ pub fn present(app: Arc<AppState>, account: AccountId, account_email: String) ->
     ui::append(&root, &scroller)?;
 
     let window = Window::new().context("could not create the key manager window")?;
-    window.SetTitle("PGP Keys")?;
+    window.SetTitle("PGP keys")?;
     window.SetContent(&root)?;
+    crate::platform::apply_window_icon(&window);
 
     let events = ui::Revokers::default();
 

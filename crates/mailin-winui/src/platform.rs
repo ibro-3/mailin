@@ -28,6 +28,30 @@ use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 /// `mailin_core::ui_constants`; keeps the SQLite outbox and SMTP submission sane.
 pub const MAX_ATTACHMENT_BYTES: u64 = mailin_core::ui_constants::MAX_ATTACHMENT_BYTES;
 
+/// Set the window/taskbar icon from the deployed Assets folder (1.4). The
+/// installer and MSIX place `Assets\` next to the executable; an unpackaged
+/// build without the assets keeps the default icon. Best-effort: a missing
+/// icon must never block window creation.
+pub fn apply_window_icon(window: &mailin_winui_sys::Window) {
+    use windows_core::Interface as _;
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Some(dir) = exe.parent() else {
+        return;
+    };
+    let icon = dir.join("Assets").join("Square44x44Logo.ico");
+    let Some(icon_path) = icon.to_str() else {
+        return;
+    };
+    if let Ok(app_window) = window
+        .cast::<mailin_winui_sys::IWindow2>()
+        .and_then(|window| window.AppWindow())
+    {
+        let _ = app_window.SetIcon(icon_path);
+    }
+}
+
 /// Show the common open dialog. Returns an empty list when the user cancels.
 pub fn pick_files(title: &str) -> Vec<PathBuf> {
     let mut buffer = vec![0u16; 65_536];

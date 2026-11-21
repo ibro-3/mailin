@@ -592,6 +592,7 @@ pub fn present(
     let window = Window::new().context("could not create the compose window")?;
     window.SetTitle("New message")?;
     window.SetContent(&root)?;
+    crate::platform::apply_window_icon(&window);
     // Publish the window so the dirty-title helper can reach it.
     *window_slot.borrow_mut() = Some(window.clone());
     update_title(dirty.load(Ordering::Relaxed));

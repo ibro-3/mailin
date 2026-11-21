@@ -433,6 +433,7 @@ pub fn present(
         });
     }
     window.SetContent(&root)?;
+    crate::platform::apply_window_icon(&window);
 
     // Escape closes the account window, the standard Windows dismissal for a
     // modal setup surface. Attached to the content root so it works wherever

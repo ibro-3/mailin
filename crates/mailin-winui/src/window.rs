@@ -2140,6 +2140,7 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
     }
     window.SetTitle("Mailin")?;
     window.SetContent(&root)?;
+    crate::platform::apply_window_icon(&window);
 
     // Responsive layout handler.
     //
