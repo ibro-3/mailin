@@ -130,40 +130,6 @@ pub(super) fn request_save_attachment(
     );
 }
 
-/// Unread message IDs from the inbox folder of `account`.
-///
-/// Runs on a background thread: it reads the folder list and pages through
-/// the inbox, so a large inbox is fully covered (the first-100 fallback
-/// silently dropped older unread messages). The page count is capped as a
-/// sanity limit.
-pub(super) fn unread_inbox_message_ids(
-    mailin: &std::sync::Arc<mailin_core::client::Mailin>,
-    account_id: AccountId,
-) -> Vec<MessageId> {
-    let Ok(folders) = mailin.list_folders(&account_id) else {
-        return Vec::new();
-    };
-    let Some(folder) = folders.iter().find(|f| f.role == FolderRole::Inbox) else {
-        return Vec::new();
-    };
-    // The store clamps the limit to 1000; 50 pages of 1000 is far beyond any
-    // real inbox, and the bound keeps a pathological store from looping.
-    const PAGE: u32 = 1000;
-    const MAX_PAGES: u32 = 50;
-    let mut ids = Vec::new();
-    for page in 0..MAX_PAGES {
-        let Ok(messages) = mailin.list_messages(folder.id, page * PAGE, PAGE) else {
-            break;
-        };
-        let done = (messages.len() as u32) < PAGE;
-        ids.extend(messages.into_iter().filter(|m| !m.is_seen()).map(|m| m.id));
-        if done {
-            break;
-        }
-    }
-    ids
-}
-
 /// Outcome of saving one attachment in a background batch.
 pub(super) enum BatchSave {
     Saved,

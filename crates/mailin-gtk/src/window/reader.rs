@@ -1442,47 +1442,13 @@ impl MainWindow {
     }
 
     /// Handle "Mark as read" action from notification.
-    /// Parameter format: "account_id:message_id1,message_id2,..." (message IDs optional)
+    /// Parameter format: "account_id:message_id1,message_id2,...". The ids are
+    /// required: a notification must never act on mail it did not name (the
+    /// old "all unread inbox" fallback could mark the whole inbox read).
     pub fn notification_mark_read(&self, param: &str) {
-        let (account_id_str, ids_str) = param.split_once(':').unwrap_or((param, ""));
-        let Ok(account_id) = account_id_str.parse::<AccountId>() else {
+        let Some(ids) = notification_message_ids(param) else {
             return;
         };
-
-        // If message IDs provided, use them; otherwise fetch unread messages from inbox
-        let ids: Vec<MessageId> = if !ids_str.is_empty() {
-            ids_str
-                .split(',')
-                .filter_map(|s| s.parse::<i64>().ok().map(MessageId))
-                .collect()
-        } else {
-            // Reading the inbox is a store query: run it off the main thread.
-            let mailin = std::sync::Arc::clone(&self.app.mailin);
-            let app = Rc::clone(&self.app);
-            background::spawn_result(
-                move || unread_inbox_message_ids(&mailin, account_id),
-                move |result| {
-                    let Ok(ids) = result else {
-                        tracing::error!("the notification lookup worker failed");
-                        return;
-                    };
-                    if ids.is_empty() {
-                        return;
-                    }
-                    // Mark as read by adding \Seen flag
-                    app.engine
-                        .bulk_set_flags(&ids, vec!["\\Seen".to_owned()], Vec::new());
-                    if let Some(this) = live_window() {
-                        this.toast("Marked as read");
-                    }
-                },
-            );
-            return;
-        };
-
-        if ids.is_empty() {
-            return;
-        }
         // Mark as read by adding \Seen flag
         self.app
             .engine
@@ -1491,45 +1457,13 @@ impl MainWindow {
     }
 
     /// Handle "Archive" action from notification.
-    /// Parameter format: "account_id:message_id1,message_id2,..." (message IDs optional)
+    /// Parameter format: "account_id:message_id1,message_id2,...". Ids are
+    /// required — archiving "all unread" would destroy mail the notification
+    /// never named, so a parameter without ids is ignored.
     pub fn notification_archive(&self, param: &str) {
-        let (account_id_str, ids_str) = param.split_once(':').unwrap_or((param, ""));
-        let Ok(account_id) = account_id_str.parse::<AccountId>() else {
+        let Some(ids) = notification_message_ids(param) else {
             return;
         };
-
-        // If message IDs provided, use them; otherwise fetch unread messages from inbox
-        let ids: Vec<MessageId> = if !ids_str.is_empty() {
-            ids_str
-                .split(',')
-                .filter_map(|s| s.parse::<i64>().ok().map(MessageId))
-                .collect()
-        } else {
-            // Reading the inbox is a store query: run it off the main thread.
-            let mailin = std::sync::Arc::clone(&self.app.mailin);
-            let app = Rc::clone(&self.app);
-            background::spawn_result(
-                move || unread_inbox_message_ids(&mailin, account_id),
-                move |result| {
-                    let Ok(ids) = result else {
-                        tracing::error!("the notification lookup worker failed");
-                        return;
-                    };
-                    if ids.is_empty() {
-                        return;
-                    }
-                    app.engine.archive_messages(&ids);
-                    if let Some(this) = live_window() {
-                        this.toast("Archiving…");
-                    }
-                },
-            );
-            return;
-        };
-
-        if ids.is_empty() {
-            return;
-        }
         self.app.engine.archive_messages(&ids);
         self.toast("Archiving…");
     }
@@ -1975,6 +1909,50 @@ impl MainWindow {
             this.toast("Select a message first");
             return;
         }
+        let unified = this.selection.borrow().unified_inbox;
+        if unified {
+            // The unified inbox spans accounts: offer every account's folders
+            // and move each account's messages into its own destination. The
+            // folder list only holds the virtual unified row here, so gather
+            // the real folders off the main thread first.
+            let mailin = std::sync::Arc::clone(&this.app.mailin);
+            let accounts = this.accounts.borrow().clone();
+            let window_id = this.window_id.get();
+            background::spawn_result(
+                move || {
+                    let mut folders = Vec::new();
+                    for account in &accounts {
+                        match mailin.list_folders(&account.id) {
+                            Ok(list) => folders.extend(list),
+                            Err(error) => {
+                                tracing::warn!(%error, "could not list folders for the move picker");
+                            }
+                        }
+                    }
+                    (accounts, folders)
+                },
+                move |result| {
+                    let Some(this) = live_window() else {
+                        return;
+                    };
+                    if this.window_id.get() != window_id {
+                        return;
+                    }
+                    let Ok((accounts, folders)) = result else {
+                        this.toast("Could not load folders");
+                        return;
+                    };
+                    crate::move_dialog::show_grouped(&this.widgets.window, &accounts, &folders, {
+                        let this = Rc::clone(&this);
+                        let folders = folders.clone();
+                        move |folder_id| {
+                            this.move_to_folder_grouped(&ids, &folders, folder_id);
+                        }
+                    });
+                },
+            );
+            return;
+        }
         let current = this.selection.borrow().folder;
         let folders = this.folders.borrow().clone();
         crate::move_dialog::show(&this.widgets.window, &folders, current, {
@@ -1992,5 +1970,123 @@ impl MainWindow {
                 );
             }
         });
+    }
+
+    /// Move a cross-account selection into `target`, which belongs to one
+    /// account. Each other account's messages go to the same-named folder
+    /// when it has one; the rest stay put and are named in the toast.
+    fn move_to_folder_grouped(&self, ids: &[MessageId], folders: &[Folder], target: FolderId) {
+        let Some(destination) = folders.iter().find(|folder| folder.id == target) else {
+            return;
+        };
+        let mut per_account: std::collections::HashMap<AccountId, (FolderId, Vec<MessageId>)> =
+            std::collections::HashMap::new();
+        let mut skipped = 0usize;
+        {
+            let messages = self.messages.borrow();
+            for id in ids {
+                let Some(message) = messages.iter().find(|message| message.id == *id) else {
+                    continue;
+                };
+                let Some(source) = folders.iter().find(|folder| folder.id == message.folder_id)
+                else {
+                    continue;
+                };
+                let account_target = if source.account_id == destination.account_id {
+                    Some(target)
+                } else {
+                    folders
+                        .iter()
+                        .find(|folder| {
+                            folder.account_id == source.account_id
+                                && folder.name == destination.name
+                        })
+                        .map(|folder| folder.id)
+                };
+                match account_target {
+                    Some(folder_id) => per_account
+                        .entry(source.account_id)
+                        .or_insert_with(|| (folder_id, Vec::new()))
+                        .1
+                        .push(*id),
+                    None => skipped += 1,
+                }
+            }
+        }
+        if per_account.is_empty() {
+            self.toast("No matching folder in the other accounts");
+            return;
+        }
+        let pairs = self.undo_pairs(ids);
+        let mut moved = 0usize;
+        for (_, (folder_id, account_ids)) in per_account {
+            moved += account_ids.len();
+            self.app.engine.move_messages(&account_ids, folder_id);
+        }
+        self.refresh_folders();
+        self.refresh_messages();
+        let text = if skipped > 0 {
+            format!(
+                "Moved {}; {} left in place (no matching folder)",
+                mailin_core::plural(moved, "message", "messages"),
+                mailin_core::plural(skipped, "message", "messages")
+            )
+        } else {
+            format!(
+                "Moved {}",
+                mailin_core::plural(moved, "message", "messages")
+            )
+        };
+        self.toast_undo_move(&text, &pairs);
+    }
+}
+
+/// Parse a notification action parameter ("account_id:id1,id2,...") into the
+/// message ids it names. Returns `None` when the account or any id is missing
+/// or malformed: notification actions must only ever touch the exact messages
+/// the notification was about, never a broader fallback set. Mirrors the
+/// WinUI toast parser (all-or-nothing, capped at 500 ids).
+fn notification_message_ids(param: &str) -> Option<Vec<MessageId>> {
+    const MAX_IDS: usize = 500;
+    let (account_id_str, ids_str) = param.split_once(':')?;
+    account_id_str.parse::<AccountId>().ok()?;
+    let mut ids = Vec::new();
+    for entry in ids_str.split(',') {
+        if ids.len() >= MAX_IDS {
+            return None;
+        }
+        ids.push(MessageId(entry.parse::<i64>().ok()?));
+    }
+    if ids.is_empty() { None } else { Some(ids) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::notification_message_ids;
+    use mailin_core::MessageId;
+
+    const ACCOUNT: &str = "6f9619ff-8b86-d011-b42d-00c04fc964ff";
+
+    #[test]
+    fn notification_param_requires_account_and_ids() {
+        assert_eq!(
+            notification_message_ids(&format!("{ACCOUNT}:1,2,3")),
+            Some(vec![MessageId(1), MessageId(2), MessageId(3)])
+        );
+        // Account-only parameters (the old whole-inbox fallback) are refused.
+        assert_eq!(notification_message_ids(ACCOUNT), None);
+        assert_eq!(notification_message_ids(&format!("{ACCOUNT}:")), None);
+        assert_eq!(notification_message_ids(""), None);
+        assert_eq!(notification_message_ids("not-a-uuid:1"), None);
+        assert_eq!(notification_message_ids("7:1"), None);
+        // A malformed id fails the whole list rather than acting on a subset.
+        assert_eq!(notification_message_ids(&format!("{ACCOUNT}:x")), None);
+        assert_eq!(notification_message_ids(&format!("{ACCOUNT}:1,x,3")), None);
+        // Oversized lists are refused (matches the WinUI cap).
+        let many = (0..501)
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        assert_eq!(notification_message_ids(&format!("{ACCOUNT}:{many}")), None);
     }
 }

@@ -131,6 +131,8 @@ impl MainWindow {
     /// Desktop notification for background mail. Clicking it activates the
     /// application through the default action. Buttons act on exactly the
     /// messages that arrived in this sync — never on the whole unread inbox.
+    /// When the arriving ids are unknown the buttons are omitted entirely:
+    /// acting on "all unread" would archive mail the notification never named.
     pub(super) fn notify_new_mail(
         &self,
         account_id: AccountId,
@@ -162,12 +164,12 @@ impl MainWindow {
             .unwrap_or_else(|| "Mailin".to_owned());
 
         // Parameter for notification actions: account_id plus the message IDs
-        // this notification is about (comma-separated). The handlers fall back
-        // to unread inbox messages only when the IDs are missing.
+        // this notification is about (comma-separated). Without ids there is
+        // nothing safe to act on, so no action buttons are offered.
         let param = if message_ids.is_empty() {
-            account_id.to_string()
+            None
         } else {
-            format!(
+            Some(format!(
                 "{}:{}",
                 account_id,
                 message_ids
@@ -175,7 +177,7 @@ impl MainWindow {
                     .map(|id| id.0.to_string())
                     .collect::<Vec<_>>()
                     .join(",")
-            )
+            ))
         };
 
         let notification = gio::Notification::new(mailin_core::plural_noun(
@@ -189,13 +191,15 @@ impl MainWindow {
         )));
         notification.set_default_action("app.present");
 
-        // Add "Mark as read" button
-        notification.add_button(
-            "Mark as read",
-            &format!("app.notification-mark-read::{}", param),
-        );
-        // Add "Archive" button
-        notification.add_button("Archive", &format!("app.notification-archive::{}", param));
+        if let Some(param) = param {
+            // Add "Mark as read" button
+            notification.add_button(
+                "Mark as read",
+                &format!("app.notification-mark-read::{}", param),
+            );
+            // Add "Archive" button
+            notification.add_button("Archive", &format!("app.notification-archive::{}", param));
+        }
 
         application.send_notification(Some(&format!("mailin-{account_id}")), &notification);
     }
