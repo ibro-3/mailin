@@ -537,7 +537,9 @@ pub fn present(
         is_html_mode_clone.store(html_toggle_clone.IsOn().unwrap_or(false), Ordering::Relaxed);
     })?);
 
-    // PGP options
+    // PGP options live in a collapsible "Security" expander below the action
+    // bar, not crammed into the toolbar (5.7). The toggles keep their names so
+    // the send action reads them unchanged.
     let (encrypt_row, encrypt_toggle) = ui::switch_row(
         "Encrypt",
         "Encrypt and sign the message for every recipient",
@@ -554,8 +556,10 @@ pub fn present(
         Some("On"),
         Some("Off"),
     )?;
-    ui::append(&header, &encrypt_row)?;
-    ui::append(&header, &sign_row)?;
+    let security_panel = ui::stack_sm(Orientation::Vertical)?;
+    ui::append(&security_panel, &encrypt_row)?;
+    ui::append(&security_panel, &sign_row)?;
+    let security_expander = ui::settings_card("Security", &security_panel, false)?;
 
     ui::set_row(&header, 2)?;
     ui::append(&root, &header)?;
@@ -588,6 +592,8 @@ pub fn present(
     ui::append(&form, &ui::field("Bcc", &bcc)?)?;
     ui::append(&form, &bcc_suggestions)?;
     ui::append(&form, &ui::field("Subject", &subject)?)?;
+    // Collapsible PGP options (5.7).
+    ui::append(&form, &security_expander)?;
 
     // Setup contact autocomplete for recipient fields
     setup_contact_autocomplete(&to, &to_suggestions, &app, account_id, &revokers)?;
