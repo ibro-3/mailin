@@ -150,11 +150,10 @@ pub fn present(
 
     let header = ui::stack_xs(mailin_winui_sys::Orientation::Vertical)?;
     let title = ui::heading1(title_text)?;
-    ui::margin_horizontal(&title, 20.0)?;
-    ui::margin_vertical(&title, 10.0)?;
+    ui::margin_horizontal(&title, 24.0)?;
+    ui::margin_vertical(&title, 8.0)?;
     let subtitle = ui::text(subtitle_text)?;
-    ui::margin_horizontal(&subtitle, 20.0)?;
-    ui::margin(&subtitle, 20.0, 0.0, 20.0, 8.0)?;
+    ui::margin(&subtitle, 24.0, 0.0, 24.0, 8.0)?;
     ui::append(&header, &title)?;
     ui::append(&header, &subtitle)?;
     ui::set_row(&header, 0)?;

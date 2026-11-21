@@ -71,7 +71,9 @@ pub fn show_preferences(
         .context("could not title the preferences dialog")?;
 
     let main_panel = ui::stack_lg(mailin_winui_sys::Orientation::Vertical)?;
-    ui::margin_xl(&main_panel)?;
+    // The ContentDialog template already pads its content 24px; adding another
+    // horizontal margin here doubled the side gutters (6.5). Keep only a small
+    // vertical breathing room.
     ui::margin_vertical(&main_panel, 8.0)?;
 
     let (general_panel, general) =

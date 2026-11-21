@@ -1820,8 +1820,8 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
     ui::append(&host, &mail)?;
 
     // ----------------------------------------------------------- folders
-    let sidebar = ui::stack(Orientation::Vertical, 6.0)?;
-    ui::margin(&sidebar, 10.0, 8.0, 6.0, 8.0)?;
+    let sidebar = ui::stack(Orientation::Vertical, 8.0)?;
+    ui::margin(&sidebar, 8.0, 8.0, 8.0, 8.0)?;
     ui::append(&sidebar, &sidebar_account_combo)?;
     let folder_heading = ui::subheading("Folders")?;
     ui::append(&sidebar, &folder_heading)?;
@@ -1858,7 +1858,7 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
         (GridUnitType::Auto, 0.0),
         (GridUnitType::Auto, 0.0),
     ])?;
-    ui::margin(&list_header, 6.0, 0.0, 6.0, 4.0)?;
+    ui::margin(&list_header, 8.0, 0.0, 8.0, 4.0)?;
     let list_title = ui::subheading("Messages")?;
     ui::append(&list_header, &list_title)?;
     let list_updating = ui::text("Updating…")?;
@@ -1888,7 +1888,7 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
     // The bulk bar sits above the list and stays hidden until a row is
     // ticked. One dropdown keeps it a single row tall even in a narrow pane.
     let bulk_bar = ui::grid_row(&[(GridUnitType::Star, 1.0), (GridUnitType::Auto, 0.0)])?;
-    ui::margin(&bulk_bar, 6.0, 2.0, 6.0, 4.0)?;
+    ui::margin(&bulk_bar, 8.0, 4.0, 8.0, 4.0)?;
     let bulk_count = ui::text("0 selected")?;
     ui::append(&bulk_bar, &bulk_count)?;
     let bulk_actions = ui::combo(
@@ -1963,7 +1963,7 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
     ui::set_visible(&reader_content, false)?;
     ui::append(&reader_host, &reader_content)?;
 
-    let header = ui::stack(Orientation::Vertical, 6.0)?;
+    let header = ui::stack(Orientation::Vertical, 8.0)?;
     // Two Grid columns keep the state toggles at the right edge; a stretched
     // spacer in a horizontal StackPanel has no effect on the stacking axis.
     let actions = ui::grid_row(&[(GridUnitType::Star, 1.0), (GridUnitType::Auto, 0.0)])?;
