@@ -550,6 +550,11 @@ impl MainWindow {
                     bottom: thickness,
                 });
             }
+            // Keep the keyboard cursor visible: scroll the focused row into
+            // view so Down past the viewport does not move it off-screen (3.2).
+            if focused && let Ok(element) = button.cast::<mailin_winui_sys::IUIElement>() {
+                let _ = element.StartBringIntoView();
+            }
         }
         if let Some(bar) = bar {
             let _ = ui::set_visible(&bar, focused);

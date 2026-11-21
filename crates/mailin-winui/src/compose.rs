@@ -447,6 +447,8 @@ pub fn present(
         Some("Save draft (Ctrl+S, auto-saves every 30 seconds)"),
     )?;
     let send = ui::button("Send", Some("Send"), Some("Send message (Ctrl+Enter)"))?;
+    // Send is the composer's single primary action: accent styling (5.1).
+    ui::accent_button(&send)?;
     ui::append(&header, &attach)?;
     ui::append(&header, &save)?;
     ui::append(&header, &send)?;
