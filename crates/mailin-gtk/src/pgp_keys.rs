@@ -227,6 +227,7 @@ fn build_key_rows(
             confirm.add_response("cancel", "Cancel");
             confirm.add_response("delete", "Delete");
             confirm.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
+            confirm.set_default_response(Some("cancel"));
             confirm.set_close_response("cancel");
 
             let app = Rc::clone(&app_for_delete);

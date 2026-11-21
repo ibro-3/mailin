@@ -13,7 +13,7 @@ impl MainWindow {
             let selection = self.selection.borrow();
             (selection.unified_inbox, selection.account)
         };
-        self.widgets.banner.set_revealed(false);
+        self.widgets.banner_row.set_reveal_child(false);
         if unified_inbox {
             // Sync every account; a silent no-op in unified mode is worse
             // than N sync passes.

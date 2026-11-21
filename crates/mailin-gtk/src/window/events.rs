@@ -242,7 +242,7 @@ impl MainWindow {
             .banner
             .set_button_label(Some(if all_retryable { "Retry" } else { "Details" }));
         self.widgets.banner.set_title(&title);
-        self.widgets.banner.set_revealed(true);
+        self.widgets.banner_row.set_reveal_child(true);
         tracing::warn!(count = errors.len(), "errors surfaced in the UI");
     }
 

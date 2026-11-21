@@ -86,6 +86,9 @@ struct Widgets {
     /// E15: hidden status role that mirrors toasts for screen readers.
     live_region: gtk::Label,
     banner: adw::Banner,
+    /// Revealer wrapping the error banner + its dismiss button (S5).
+    banner_row: gtk::Revealer,
+    banner_dismiss: gtk::Button,
     account_dropdown: gtk::DropDown,
     add_button: gtk::Button,
     account_menu_button: gtk::MenuButton,
@@ -1038,9 +1041,25 @@ impl MainWindow {
         stack.set_visible_child_name("empty");
 
         let banner = adw::Banner::new("");
-        banner.set_revealed(false);
+        // A persistent condition stays until the user dismisses it (S5): the
+        // banner keeps its Retry/Details action, and a separate close button
+        // hides the row. AdwBanner has only one button slot, so the dismiss
+        // control lives beside it.
+        let banner_dismiss = gtk::Button::from_icon_name("window-close-symbolic");
+        banner_dismiss.add_css_class("flat");
+        banner_dismiss.set_tooltip_text(Some("Dismiss"));
+        banner_dismiss.update_property(&[Property::Label("Dismiss error")]);
+        let banner_box = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        banner.set_hexpand(true);
+        banner_box.append(&banner);
+        banner_box.append(&banner_dismiss);
+        let banner_row = gtk::Revealer::builder()
+            .transition_type(gtk::RevealerTransitionType::SlideDown)
+            .reveal_child(false)
+            .child(&banner_box)
+            .build();
         let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        content.append(&banner);
+        content.append(&banner_row);
         content.append(&stack);
 
         let toast = adw::ToastOverlay::new();
@@ -1105,6 +1124,8 @@ impl MainWindow {
                 toast,
                 live_region,
                 banner,
+                banner_row,
+                banner_dismiss,
                 account_dropdown,
                 add_button,
                 account_menu_button,
@@ -2634,6 +2655,10 @@ impl MainWindow {
                     this.show_error_details();
                 }
             }
+        });
+        this.widgets.banner_dismiss.connect_clicked({
+            let this = Rc::clone(this);
+            move |_| this.widgets.banner_row.set_reveal_child(false)
         });
 
         let preferences_action = gio::SimpleAction::new("preferences", None);
