@@ -341,8 +341,62 @@ pub enum ThemeMode {
     Dark,
 }
 
+impl ThemeMode {
+    /// Map the shared configuration theme to the front-end mode.
+    pub const fn from_config(theme: mailin_core::Theme) -> Self {
+        match theme {
+            mailin_core::Theme::System => Self::System,
+            mailin_core::Theme::Light => Self::Light,
+            mailin_core::Theme::Dark => Self::Dark,
+        }
+    }
+
+    /// The XAML `RequestedTheme` for this mode. `System` maps to `Default`,
+    /// which follows the OS; the token palette resolves it via `ActualTheme`.
+    #[cfg(windows)]
+    pub const fn element_theme(self) -> mailin_winui_sys::ElementTheme {
+        match self {
+            Self::System => mailin_winui_sys::ElementTheme::Default,
+            Self::Light => mailin_winui_sys::ElementTheme::Light,
+            Self::Dark => mailin_winui_sys::ElementTheme::Dark,
+        }
+    }
+}
+
+/// The last mode requested through [`apply_theme`]. Theme-change listeners
+/// (OS light/dark switch, high contrast toggle) re-resolve against it.
+#[cfg(windows)]
+static CURRENT_MODE: std::sync::Mutex<ThemeMode> = std::sync::Mutex::new(ThemeMode::System);
+
+/// The mode the token palette was last resolved for.
+#[cfg(windows)]
+pub fn current_mode() -> ThemeMode {
+    *CURRENT_MODE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Resolve the token palette for a mode. Pure so the System-resolution rules
+/// are testable on every platform: high contrast always wins; `System` follows
+/// the *actual* OS theme, never a hardcoded light palette.
+pub fn resolve_tokens(mode: ThemeMode, system_dark: bool, high_contrast: bool) -> DesignTokens {
+    if high_contrast {
+        return DesignTokens::high_contrast();
+    }
+    match mode {
+        ThemeMode::Dark => DesignTokens::dark(),
+        ThemeMode::Light => DesignTokens::default(),
+        ThemeMode::System => {
+            if system_dark {
+                DesignTokens::dark()
+            } else {
+                DesignTokens::default()
+            }
+        }
+    }
+}
+
 #[cfg(windows)]
 pub fn apply_theme(mode: ThemeMode) {
+    *CURRENT_MODE.lock().unwrap_or_else(|e| e.into_inner()) = mode;
     // The projection has no factory for `AccessibilitySettings`; the class
     // still has a default constructor, reached through the generic
     // activation factory.
@@ -353,31 +407,105 @@ pub fn apply_theme(mode: ThemeMode) {
     .map(|settings| settings.HighContrast().unwrap_or(false))
     .unwrap_or(false);
 
-    let new_tokens = if high_contrast {
-        DesignTokens::high_contrast()
-    } else {
-        match mode {
-            ThemeMode::Dark => DesignTokens::dark(),
-            ThemeMode::System | ThemeMode::Light => DesignTokens::default(),
-        }
+    // System must follow the OS theme. Before any themed root exists there is
+    // no ActualTheme to read; assume light and let watch_theme re-resolve as
+    // soon as a root is registered (it fires on the first theme evaluation).
+    let system_dark = system_theme_is_dark().unwrap_or(false);
+    set_tokens(resolve_tokens(mode, system_dark, high_contrast));
+}
+
+/// Read the OS theme from a registered themed root, if any.
+#[cfg(windows)]
+fn system_theme_is_dark() -> Option<bool> {
+    let roots = THEME_ROOTS.lock().unwrap_or_else(|e| e.into_inner());
+    let (_, root) = roots.last()?;
+    Some(root.ActualTheme().ok()? == mailin_winui_sys::ElementTheme::Dark)
+}
+
+/// Re-resolve the palette for the current mode (after an OS theme or high
+/// contrast change). Controls created afterwards pick up the new tokens;
+/// existing custom-brushed controls keep their palette until rebuilt.
+#[cfg(windows)]
+pub fn refresh_theme() {
+    apply_theme(current_mode());
+}
+
+/// Watch the system high-contrast setting for the life of the process.
+/// The subscription is deliberately kept forever (one per process).
+#[cfg(windows)]
+pub fn watch_high_contrast() {
+    let Ok(settings) = mailin_winui_sys::activate::<
+        mailin_winui_sys::AccessibilitySettings,
+        mailin_winui_sys::IAccessibilitySettings,
+    >() else {
+        tracing::warn!("could not activate AccessibilitySettings for high-contrast tracking");
+        return;
     };
-    set_tokens(new_tokens);
+    match settings.HighContrastChanged(|_, _| refresh_theme()) {
+        Ok(revoker) => std::mem::forget(revoker),
+        Err(error) => tracing::warn!(%error, "could not watch high-contrast changes"),
+    }
+}
+
+/// Themed roots, keyed by the window's `ui::keep_alive` id so `ui::release`
+/// can drop them when the window closes. The last entry is the newest window.
+#[cfg(windows)]
+static THEME_ROOTS: std::sync::Mutex<Vec<(u64, mailin_winui_sys::FrameworkElement)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Drop a closed window's themed root (called from `ui::release`).
+#[cfg(windows)]
+pub fn untrack_theme_root(window_id: u64) {
+    if let Ok(mut roots) = THEME_ROOTS.lock() {
+        roots.retain(|(id, _)| *id != window_id);
+    }
+}
+
+/// Apply the configured theme to a window root and keep the token palette in
+/// step with it: the root's `RequestedTheme` drives system-styled controls,
+/// `ActualThemeChanged` re-resolves the custom token palette when the OS
+/// theme flips under `System`, and the root is registered so other windows'
+/// System resolution can read it. Call once per window, after `SetContent`,
+/// with the id returned by `ui::keep_alive`.
+#[cfg(windows)]
+pub fn theme_root(
+    root: &impl windows_core::Interface,
+    mode: ThemeMode,
+    window_id: u64,
+    events: &crate::ui::Revokers,
+) {
+    let Ok(root) = root.cast::<mailin_winui_sys::FrameworkElement>() else {
+        tracing::warn!("could not theme the window root");
+        return;
+    };
+    if let Err(error) = root.SetRequestedTheme(mode.element_theme()) {
+        tracing::warn!(%error, "could not set the window theme");
+    }
+    if let Ok(mut roots) = THEME_ROOTS.lock() {
+        roots.retain(|(id, _)| *id != window_id);
+        roots.push((window_id, root.clone()));
+    }
+    // Re-resolve now that a root exists (System may have guessed light).
+    refresh_theme();
+    let revoker = root.ActualThemeChanged(|_, _| {
+        refresh_theme();
+    });
+    match revoker {
+        Ok(revoker) => events.keep(revoker),
+        Err(error) => tracing::warn!(%error, "could not watch the window theme"),
+    }
 }
 
 /// Apply the theme stored in the configuration.
 ///
 /// This has to run before the widgets are built: a control captures its
-/// brushes when it is created. The main window also switches its root
-/// `RequestedTheme` live, so system-styled controls recolor immediately;
-/// only controls with custom brushes keep their palette until rebuilt.
+/// brushes when it is created. Window roots additionally get `RequestedTheme`
+/// and an `ActualThemeChanged` watcher through [`theme_root`], so
+/// system-styled controls recolor immediately and the token palette follows
+/// the OS theme when the user picks System.
 #[cfg(windows)]
 pub fn apply_config_theme(theme: mailin_core::Theme) {
-    let mode = match theme {
-        mailin_core::Theme::System => ThemeMode::System,
-        mailin_core::Theme::Light => ThemeMode::Light,
-        mailin_core::Theme::Dark => ThemeMode::Dark,
-    };
-    apply_theme(mode);
+    apply_theme(ThemeMode::from_config(theme));
 }
 
 #[cfg(test)]
@@ -413,6 +541,31 @@ mod tests {
         assert_contrast(c.accent, bg, 4.5, "dark accent");
         assert_contrast(c.destructive, bg, 4.5, "dark destructive");
         assert_contrast(c.warning, bg, 4.5, "dark warning");
+    }
+
+    #[test]
+    fn system_mode_follows_the_actual_os_theme() {
+        // The old code resolved System to the light palette unconditionally,
+        // which failed contrast on a dark OS background.
+        let dark = resolve_tokens(ThemeMode::System, true, false);
+        assert_eq!(dark.colors.text_muted, Colors::dark().text_muted);
+        let light = resolve_tokens(ThemeMode::System, false, false);
+        assert_eq!(light.colors.text_muted, Colors::default().text_muted);
+        // Explicit choices ignore the OS theme.
+        let forced_light = resolve_tokens(ThemeMode::Light, true, false);
+        assert_eq!(forced_light.colors.text_muted, Colors::default().text_muted);
+        let forced_dark = resolve_tokens(ThemeMode::Dark, false, false);
+        assert_eq!(forced_dark.colors.text_muted, Colors::dark().text_muted);
+    }
+
+    #[test]
+    fn high_contrast_overrides_every_mode() {
+        for mode in [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark] {
+            for system_dark in [false, true] {
+                let tokens = resolve_tokens(mode, system_dark, true);
+                assert_eq!(tokens.colors.text_muted, Colors::high_contrast().text_muted);
+            }
+        }
     }
 }
 

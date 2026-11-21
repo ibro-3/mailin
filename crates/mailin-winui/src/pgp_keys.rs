@@ -111,6 +111,13 @@ pub fn present(app: Arc<AppState>, account: AccountId, account_email: String) ->
 
     // Keep the revokers alive for as long as the window is open.
     let token = ui::keep_alive(&window);
+    // Follow the configured theme in the key manager too (P1-W1).
+    crate::design_tokens::theme_root(
+        &root,
+        crate::design_tokens::ThemeMode::from_config(app.config().ui.theme),
+        token,
+        &events,
+    );
     let cleanup = events.clone();
     // The Closed handler must not release its own subscription: dropping the
     // revoker from inside the callback frees the delegate while it is still

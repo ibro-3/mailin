@@ -2872,7 +2872,15 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
         }
     }
 
-    let _window = ui::keep_alive(&window);
+    let window_key = ui::keep_alive(&window);
+    // Theme the root and keep the token palette following the OS theme when
+    // the user picks System (P1-W1). The main window lives for the process.
+    design_tokens::theme_root(
+        &root,
+        design_tokens::ThemeMode::from_config(state.config().ui.theme),
+        window_key,
+        &this.events,
+    );
     window.Activate().context("could not show the window")?;
     tracing::info!("WinUI window activated");
 

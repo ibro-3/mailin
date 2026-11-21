@@ -197,6 +197,18 @@ pub fn present(
         })?);
     }
 
+    // Theme the recovery window from the stored preference when the state is
+    // already open; otherwise follow the OS (P1-W1). The window lives for the
+    // rest of the process, like its revokers below.
+    let recovery_mode = state
+        .read()
+        .ok()
+        .and_then(|slot| slot.clone())
+        .map(|app| crate::design_tokens::ThemeMode::from_config(app.config().ui.theme))
+        .unwrap_or(crate::design_tokens::ThemeMode::System);
+    let recovery_token = ui::keep_alive(&window);
+    crate::design_tokens::theme_root(&root, recovery_mode, recovery_token, &revokers);
+
     window.Activate()?;
     // This window exists for the rest of the process if recovery fails; its
     // handlers must not be unsubscribed when `present` returns.

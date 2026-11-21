@@ -1333,6 +1333,13 @@ pub fn present(
     }
 
     let window_token = ui::keep_alive(&window);
+    // Follow the configured theme in the wizard too (P1-W1).
+    design_tokens::theme_root(
+        &root,
+        design_tokens::ThemeMode::from_config(app.config().ui.theme),
+        window_token,
+        &revokers,
+    );
     let cleanup = revokers.clone();
     // The Closed handler must not release its own subscription: dropping the
     // revoker from inside the callback frees the delegate while it is still

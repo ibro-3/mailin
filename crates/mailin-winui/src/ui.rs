@@ -53,6 +53,7 @@ pub fn release(id: u64) {
     if let Ok(mut windows) = WINDOWS.lock() {
         windows.retain(|(key, _)| *key != id);
     }
+    design_tokens::untrack_theme_root(id);
 }
 
 /// Keep a modal dialog and its event subscriptions alive until the host

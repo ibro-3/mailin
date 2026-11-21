@@ -1236,6 +1236,15 @@ pub fn present(
     }
 
     let window_token = ui::keep_alive(&window);
+    // Secondary windows follow the configured theme too: without this their
+    // system-styled controls rendered in the OS theme while the token brushes
+    // used the app theme (P1-W1).
+    crate::design_tokens::theme_root(
+        &root,
+        crate::design_tokens::ThemeMode::from_config(app.config().ui.theme),
+        window_token,
+        &revokers,
+    );
     // The Closed handler must not release its own subscription: dropping the
     // revoker from inside the callback frees the delegate while it is still
     // running. Keep it in a set of its own, which is never cleared.

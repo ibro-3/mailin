@@ -97,6 +97,9 @@ struct MailinApplication {
 
 impl IApplicationOverrides_Impl for MailinApplication_Impl {
     fn OnLaunched(&self, _args: Ref<LaunchActivatedEventArgs>) -> windows_core::Result<()> {
+        // High contrast can be toggled while Mailin runs; re-resolve the token
+        // palette when it changes (P1-W1).
+        crate::design_tokens::watch_high_contrast();
         let opened = self
             .state
             .read()
