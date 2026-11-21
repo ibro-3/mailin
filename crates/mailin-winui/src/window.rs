@@ -1665,32 +1665,24 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
     ui::min_width(&back_button, 40.0)?;
     ui::set_visible(&back_button, false)?;
 
-    let add_account = ui::icon_button(
+    let add_account = ui::app_bar_button(
         design_tokens::glyph::ADD,
         "Add account",
-        "Add account",
-        Some("Add a new mail account (Ctrl+Shift+A)"),
+        "Add a new mail account (Ctrl+Shift+A)",
     )?;
-    let edit_account = ui::icon_button(
+    let edit_account = ui::app_bar_button(
         design_tokens::glyph::SETTINGS,
         "Edit account",
-        "Edit account",
-        Some("Edit the selected account"),
+        "Edit the selected account",
     )?;
-    let compose = ui::icon_button(
+    let compose = ui::app_bar_button(
         design_tokens::glyph::COMPOSE,
         "Compose",
-        "Compose",
-        Some("Create a new message (Ctrl+N)"),
+        "Create a new message (Ctrl+N)",
     )?;
     // The only primary action in the toolbar: one accent, one obvious start.
     ui::accent_button(&compose)?;
-    let sync = ui::icon_button(
-        design_tokens::glyph::SYNC,
-        "Sync",
-        "Sync",
-        Some("Synchronize mail (F5)"),
-    )?;
+    let sync = ui::app_bar_button(design_tokens::glyph::SYNC, "Sync", "Synchronize mail (F5)")?;
     let sync_status = ui::text("Idle")?;
     ui::margin_left(&sync_status, 8.0)?;
     ui::vertical_alignment_center(&sync_status)?;
@@ -1731,10 +1723,27 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
     ui::append(&toolbar_commands, &hamburger)?;
     ui::append(&toolbar_commands, &title)?;
     ui::append(&toolbar_commands, &account_combo)?;
-    ui::append(&toolbar_commands, &add_account)?;
-    ui::append(&toolbar_commands, &edit_account)?;
-    ui::append(&toolbar_commands, &compose)?;
-    ui::append(&toolbar_commands, &sync)?;
+    // The action buttons live in a CommandBar so they flow into its overflow
+    // menu at narrow widths instead of clipping (9.1). Compose stays primary;
+    // the account/sync actions overflow first.
+    let toolbar_action_bar =
+        mailin_winui_sys::CommandBar::new().context("could not create the toolbar command bar")?;
+    toolbar_action_bar
+        .SetDefaultLabelPosition(mailin_winui_sys::CommandBarDefaultLabelPosition::Collapsed)?;
+    toolbar_action_bar.SetIsDynamicOverflowEnabled(true)?;
+    {
+        let primary = toolbar_action_bar.PrimaryCommands()?;
+        let compose_element: mailin_winui_sys::ICommandBarElement = compose.cast()?;
+        primary.Append(&compose_element)?;
+    }
+    {
+        let secondary = toolbar_action_bar.SecondaryCommands()?;
+        for button in [&add_account, &edit_account, &sync] {
+            let element: mailin_winui_sys::ICommandBarElement = button.cast()?;
+            secondary.Append(&element)?;
+        }
+    }
+    ui::append(&toolbar_commands, &toolbar_action_bar)?;
     ui::append(&toolbar_commands, &sync_status)?;
     ui::append(&toolbar_commands, &sync_status_live)?;
     ui::append(&toolbar_commands, &sync_ring)?;
