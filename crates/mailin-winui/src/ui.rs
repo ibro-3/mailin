@@ -961,6 +961,43 @@ pub fn set_text_value(textbox: &TextBox, value: &str) -> Result<()> {
     Ok(textbox.SetText(value)?)
 }
 
+/// A numeric entry with spin buttons and range validation (Fluent NumberBox).
+/// Used for ports and intervals so the value is constrained and parseable
+/// instead of free text (6.6).
+pub fn number_box(
+    value: f64,
+    min: f64,
+    max: f64,
+    accessible_name: Option<&str>,
+) -> Result<mailin_winui_sys::NumberBox> {
+    let number = mailin_winui_sys::NumberBox::new().context("could not create a number box")?;
+    number.SetMinimum(min)?;
+    number.SetMaximum(max)?;
+    number.SetValue(value)?;
+    number.SetSmallChange(1.0)?;
+    number
+        .SetSpinButtonPlacementMode(mailin_winui_sys::NumberBoxSpinButtonPlacementMode::Compact)?;
+    number.SetValidationMode(mailin_winui_sys::NumberBoxValidationMode::InvalidInputOverwritten)?;
+    if let Some(name) = accessible_name {
+        AutomationProperties::SetName(&number, name)?;
+    }
+    Ok(number)
+}
+
+/// Read a number box's value as an integer string for the draft parsers. An
+/// unset/NaN value reads as empty so "use the default" stays expressible.
+pub fn number_value(number: &mailin_winui_sys::NumberBox) -> String {
+    match number.Value() {
+        Ok(value) if value.is_finite() => format!("{}", value as i64),
+        _ => String::new(),
+    }
+}
+
+/// Set a number box's value from an integer (0 clears to the minimum).
+pub fn set_number_value(number: &mailin_winui_sys::NumberBox, value: i64) -> Result<()> {
+    Ok(number.SetValue(value as f64)?)
+}
+
 pub fn text_value(textbox: &impl Interface) -> String {
     textbox
         .cast::<ITextBox>()

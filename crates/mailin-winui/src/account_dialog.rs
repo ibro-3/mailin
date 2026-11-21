@@ -14,8 +14,8 @@ use mailin_core::{
     Account, AccountId, AuthMethod, OAuth2Tokens, OAuthProvider, PendingAuthorization, Security,
 };
 use mailin_winui_sys::{
-    AutomationProperties, ComboBox, Grid, IFrameworkElement, IPanel, PasswordBox, TextBlock,
-    TextBox, Window,
+    AutomationProperties, ComboBox, Grid, IFrameworkElement, IPanel, NumberBox, PasswordBox,
+    TextBlock, TextBox, Window,
 };
 use secrecy::SecretString;
 use windows_core::Interface;
@@ -53,11 +53,11 @@ struct FormRows {
     oauth_client_id: TextBox,
     oauth_tokens: Arc<Mutex<OAuth2Tokens>>,
     imap_host: TextBox,
-    imap_port: TextBox,
+    imap_port: NumberBox,
     imap_user: TextBox,
     imap_security: ComboBox,
     smtp_host: TextBox,
-    smtp_port: TextBox,
+    smtp_port: NumberBox,
     smtp_user: TextBox,
     smtp_security: ComboBox,
     signature: TextBox,
@@ -65,7 +65,7 @@ struct FormRows {
     trust_container: mailin_winui_sys::StackPanel,
     allowlist: Arc<Mutex<Vec<String>>>,
     contacts_container: mailin_winui_sys::StackPanel,
-    poll_interval: TextBox,
+    poll_interval: NumberBox,
     sync: mailin_core::AccountSyncSettings,
 }
 
@@ -87,29 +87,29 @@ impl FormRows {
                 oauth2,
                 imap: ServerDraft {
                     host: ui::text_value(&self.imap_host),
-                    port: ui::text_value(&self.imap_port),
+                    port: ui::number_value(&self.imap_port),
                     username: ui::text_value(&self.imap_user),
                     security: security_at(ui::selected_index(&self.imap_security)),
                 },
                 smtp: ServerDraft {
                     host: ui::text_value(&self.smtp_host),
-                    port: ui::text_value(&self.smtp_port),
+                    port: ui::number_value(&self.smtp_port),
                     username: ui::text_value(&self.smtp_user),
                     security: security_at(ui::selected_index(&self.smtp_security)),
                 },
                 sync: self.sync.clone(),
             },
-            poll_interval_raw: ui::text_value(&self.poll_interval),
+            poll_interval_raw: ui::number_value(&self.poll_interval),
         }
     }
 }
 
 struct SuggestionWidgets {
     imap_host: TextBox,
-    imap_port: TextBox,
+    imap_port: NumberBox,
     imap_security: ComboBox,
     smtp_host: TextBox,
-    smtp_port: TextBox,
+    smtp_port: NumberBox,
     smtp_security: ComboBox,
 }
 
@@ -265,7 +265,7 @@ pub fn present(
     let incoming = ui::subheading("Incoming mail (IMAP)")?;
     ui::append(&server_panel, &incoming)?;
     let imap_host = ui::text_box("imap.example.com", Some("IMAP server"))?;
-    let imap_port = ui::text_box("993", Some("Port"))?;
+    let imap_port = ui::number_box(993.0, 1.0, 65535.0, Some("IMAP port"))?;
     let imap_user = ui::text_box("Leave empty to use the email address", Some("Username"))?;
     let imap_security = ui::combo(&["TLS", "STARTTLS", "None"], 0, Some("Encryption"))?;
     ui::append(&server_panel, &ui::field("IMAP server", &imap_host)?)?;
@@ -280,7 +280,7 @@ pub fn present(
     let outgoing = ui::subheading("Outgoing mail (SMTP)")?;
     ui::append(&server_panel, &outgoing)?;
     let smtp_host = ui::text_box("smtp.example.com", Some("SMTP server"))?;
-    let smtp_port = ui::text_box("465", Some("Port"))?;
+    let smtp_port = ui::number_box(465.0, 1.0, 65535.0, Some("SMTP port"))?;
     let smtp_user = ui::text_box("Leave empty to use the email address", Some("Username"))?;
     let smtp_security = ui::combo(&["TLS", "STARTTLS", "None"], 0, Some("Encryption"))?;
     ui::append(&server_panel, &ui::field("SMTP server", &smtp_host)?)?;
@@ -292,12 +292,13 @@ pub fn present(
     ui::set_visible(&smtp_security_warning, false)?;
     ui::append(&server_panel, &smtp_security_warning)?;
 
-    // Per-account poll interval override; empty or 0 means "use the global default".
+    // Per-account poll interval override; 0 means "use the global default".
     let sync_heading = ui::subheading("Synchronization")?;
     ui::append(&advanced_panel, &sync_heading)?;
-    let poll_interval = ui::text_box("0", Some("Poll interval override (seconds)"))?;
+    let poll_interval =
+        ui::number_box(0.0, 0.0, 86400.0, Some("Poll interval override (seconds)"))?;
     poll_interval.SetPlaceholderText(
-        "Seconds between polls for this account; 0 or empty uses the global default (15 or more)",
+        "Seconds between polls for this account; 0 uses the global default (15 or more)",
     )?;
     ui::append(
         &advanced_panel,
@@ -644,7 +645,7 @@ pub fn present(
         }
 
         let _ = imap_host.SetText(&account.imap.host);
-        let _ = imap_port.SetText(&account.imap.port.to_string());
+        let _ = ui::set_number_value(&imap_port, account.imap.port as i64);
         let _ = imap_user.SetText(&account.imap.username);
         ui::select_index(&imap_security, security_index(account.imap.security));
         let _ = ui::set_visible(
@@ -653,14 +654,17 @@ pub fn present(
         );
 
         let _ = smtp_host.SetText(&account.smtp.host);
-        let _ = smtp_port.SetText(&account.smtp.port.to_string());
+        let _ = ui::set_number_value(&smtp_port, account.smtp.port as i64);
         let _ = smtp_user.SetText(&account.smtp.username);
         ui::select_index(&smtp_security, security_index(account.smtp.security));
         let _ = ui::set_visible(
             &smtp_security_warning,
             account.smtp.security == Security::None,
         );
-        let _ = poll_interval.SetText(&account.sync.poll_interval_secs.unwrap_or(0).to_string());
+        let _ = ui::set_number_value(
+            &poll_interval,
+            account.sync.poll_interval_secs.unwrap_or(0) as i64,
+        );
 
         // Disable email field in edit mode (account identity shouldn't change)
         let _ = ui::set_enabled(&email, false);
@@ -964,7 +968,7 @@ pub fn present(
                     .is_some_and(|previous| previous.imap_host == imap_text);
             if imap_untouched {
                 let _ = widgets.imap_host.SetText(&suggestion.imap_host);
-                let _ = widgets.imap_port.SetText(&suggestion.imap_port.to_string());
+                let _ = ui::set_number_value(&widgets.imap_port, suggestion.imap_port as i64);
                 ui::select_index(
                     &widgets.imap_security,
                     security_index(suggestion.imap_security),
@@ -978,7 +982,7 @@ pub fn present(
                     .is_some_and(|previous| previous.smtp_host == smtp_text);
             if smtp_untouched {
                 let _ = widgets.smtp_host.SetText(&suggestion.smtp_host);
-                let _ = widgets.smtp_port.SetText(&suggestion.smtp_port.to_string());
+                let _ = ui::set_number_value(&widgets.smtp_port, suggestion.smtp_port as i64);
                 ui::select_index(
                     &widgets.smtp_security,
                     security_index(suggestion.smtp_security),
@@ -1023,13 +1027,13 @@ pub fn present(
             let suggestion = preset.suggestion();
             programmatic.store(true, std::sync::atomic::Ordering::Relaxed);
             let _ = widgets.imap_host.SetText(&suggestion.imap_host);
-            let _ = widgets.imap_port.SetText(&suggestion.imap_port.to_string());
+            let _ = ui::set_number_value(&widgets.imap_port, suggestion.imap_port as i64);
             ui::select_index(
                 &widgets.imap_security,
                 security_index(suggestion.imap_security),
             );
             let _ = widgets.smtp_host.SetText(&suggestion.smtp_host);
-            let _ = widgets.smtp_port.SetText(&suggestion.smtp_port.to_string());
+            let _ = ui::set_number_value(&widgets.smtp_port, suggestion.smtp_port as i64);
             ui::select_index(
                 &widgets.smtp_security,
                 security_index(suggestion.smtp_security),
