@@ -905,12 +905,12 @@ impl MainWindow {
                 }
             }
         } else if is_pdf {
-            // PDF preview - show icon with page count
-            let pdf_icon = ui::text("📄")?;
-            pdf_icon.SetFontSize(32.0)?;
+            // PDF preview: a Fluent document glyph (not an emoji) with a
+            // caption label, sized to the type ramp.
+            let pdf_icon = ui::icon(design_tokens::glyph::DRAFTS)?;
+            pdf_icon.SetFontSize(28.0)?;
             ui::append(&container, &pdf_icon)?;
-            let pdf_label = ui::text("PDF")?;
-            pdf_label.SetFontSize(10.0)?;
+            let pdf_label = ui::caption("PDF")?;
             ui::append(&container, &pdf_label)?;
         }
 

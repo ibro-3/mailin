@@ -1628,7 +1628,7 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
     ])?;
     ui::margin_horizontal(&toolbar, 12.0)?;
     ui::margin_vertical(&toolbar, 8.0)?;
-    let title = ui::heading("Mailin", Some(20.0), Some(700), Some(1))?;
+    let title = ui::heading("Mailin", Some(20.0), Some(600), Some(1))?;
     let account_combo = ui::combo(&[], 0, Some("Switch account"))?;
     ui::min_width(&account_combo, 220.0)?;
     // Compact toolbars hide the header picker; this copy lives in the folder
@@ -1781,7 +1781,7 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
     let welcome = ui::stack_md(Orientation::Vertical)?;
     ui::margin_xl(&welcome)?;
     ui::margin_vertical(&welcome, 40.0)?;
-    let welcome_title = ui::heading("Welcome to Mailin", Some(28.0), Some(700), Some(1))?;
+    let welcome_title = ui::heading("Welcome to Mailin", Some(28.0), Some(600), Some(1))?;
     let welcome_body = ui::text("Add a mail account to read and send mail.")?;
     let welcome_add = ui::button(
         "Add account…",
@@ -1932,7 +1932,7 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
     ui::margin_vertical(&reader_empty, 16.0)?;
     ui::append(
         &reader_empty,
-        &ui::heading("Select a message", Some(22.0), Some(600), Some(2))?,
+        &ui::heading("Select a message", Some(20.0), Some(600), Some(2))?,
     )?;
     ui::append(
         &reader_empty,
@@ -1999,8 +1999,10 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
     ui::append(&actions, &actions_right)?;
     ui::append(&header, &actions)?;
 
-    let reader_subject = ui::heading("", Some(22.0), Some(700), Some(2))?;
-    let reader_from = ui::heading("", Some(14.0), Some(600), Some(3))?;
+    // Subject is the reader's title (Title 24 semibold); the sender line is
+    // BodyStrong 14, not a heading (4.9 / P2-1).
+    let reader_subject = ui::heading("", Some(24.0), Some(600), Some(2))?;
+    let reader_from = ui::heading("", Some(14.0), Some(600), None)?;
     let reader_to = ui::text("")?;
     let reader_cc = ui::text("")?;
     let reader_date = ui::text("")?;

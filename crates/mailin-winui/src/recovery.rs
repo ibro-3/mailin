@@ -26,7 +26,7 @@ pub fn present(
     let heading = ui::heading(
         "Mailin could not open its local data",
         Some(20.0),
-        Some(700),
+        Some(600),
         Some(1),
     )?;
     ui::append(&root, &heading)?;

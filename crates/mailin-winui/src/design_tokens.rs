@@ -178,12 +178,16 @@ pub struct Typography {
 }
 
 impl Typography {
+    /// Fluent type ramp: Caption 12, Body 14, BodyStrong/Subtitle 20,
+    /// Title 24, TitleLarge 28. There is no 18pt step; section headings use
+    /// BodyLarge 16 semibold. Weights follow the ramp: titles semibold (600),
+    /// captions regular (400).
     pub fn default() -> Self {
         Self {
             caption_size: 12.0,
             body_size: 14.0,
             subheading_size: 16.0,
-            h3_size: 18.0,
+            h3_size: 16.0,
             h2_size: 20.0,
             h1_size: 24.0,
             icon_size: 16.0,

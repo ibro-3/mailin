@@ -97,7 +97,7 @@ pub fn present(
         let window_slot = Rc::clone(&window_slot);
         Rc::new(move |is_dirty: bool| {
             let title = if is_dirty {
-                "● New Message"
+                "● New message"
             } else {
                 "New message"
             };

@@ -165,13 +165,13 @@ pub fn heading(
     Ok(block)
 }
 
-/// Heading 1 — page title (24pt, bold, Level1)
+/// Heading 1 — page title (Title 24pt, semibold, Level1)
 pub fn heading1(value: &str) -> Result<TextBlock> {
     let tokens = design_tokens::tokens();
     heading(
         value,
         Some(tokens.typography.h1_size),
-        Some(tokens.typography.weight_bold),
+        Some(tokens.typography.weight_semibold),
         Some(1),
     )
 }
@@ -187,7 +187,7 @@ pub fn heading2(value: &str) -> Result<TextBlock> {
     )
 }
 
-/// Heading 3 — dialog section (18pt, semibold, Level3)
+/// Heading 3 — dialog section (BodyLarge 16pt, semibold, Level3)
 pub fn heading3(value: &str) -> Result<TextBlock> {
     let tokens = design_tokens::tokens();
     heading(
@@ -209,15 +209,10 @@ pub fn subheading(value: &str) -> Result<TextBlock> {
     )
 }
 
-/// Caption / small label (12pt, semibold)
+/// Caption / small label (Caption 12pt, regular — Fluent captions are not bold)
 pub fn caption(value: &str) -> Result<TextBlock> {
     let tokens = design_tokens::tokens();
-    heading(
-        value,
-        Some(tokens.typography.caption_size),
-        Some(tokens.typography.weight_semibold),
-        None,
-    )
+    heading(value, Some(tokens.typography.caption_size), None, None)
 }
 
 /// Body text (14pt, normal)
