@@ -2485,9 +2485,18 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
     // keyboard accelerators remain as a second path.
     {
         let flyout = MenuFlyout::new().context("could not create the app menu")?;
-        let add_item = |label: &str, handler: Box<dyn Fn() + 'static>| -> Result<()> {
+        let add_item = |label: &str,
+                        glyph: &str,
+                        accel: &str,
+                        handler: Box<dyn Fn() + 'static>|
+         -> Result<()> {
             let item = MenuFlyoutItem::new()?;
             item.SetText(label)?;
+            // Icon + accelerator text make the menu scannable and teach the
+            // keyboard path (9.2); both APIs are already projected.
+            let icon: mailin_winui_sys::IconElement = ui::font_icon(glyph)?.cast()?;
+            item.SetIcon(&icon)?;
+            item.SetKeyboardAcceleratorTextOverride(accel)?;
             let revoker = item.Click(move |_, _| handler())?;
             this.events.keep(revoker);
             let base: mailin_winui_sys::MenuFlyoutItemBase = item.cast()?;
@@ -2496,6 +2505,8 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
         };
         add_item(
             "Settings",
+            design_tokens::glyph::SETTINGS,
+            "Ctrl+,",
             Box::new({
                 let this = Rc::downgrade(&this);
                 move || {
@@ -2507,6 +2518,8 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
         )?;
         add_item(
             "Keyboard shortcuts",
+            design_tokens::glyph::KEYBOARD,
+            "F1",
             Box::new({
                 let this = Rc::downgrade(&this);
                 move || {
@@ -2518,6 +2531,8 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
         )?;
         add_item(
             "About Mailin",
+            design_tokens::glyph::INFO,
+            "",
             Box::new({
                 let this = Rc::downgrade(&this);
                 move || {

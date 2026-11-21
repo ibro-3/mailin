@@ -158,6 +158,8 @@ pub mod glyph {
     pub const JUNK: &str = "\u{E733}"; // Blocked
     pub const ARCHIVE: &str = "\u{E7B8}";
     pub const FOLDER: &str = "\u{E8B7}";
+    pub const INFO: &str = "\u{E946}";
+    pub const KEYBOARD: &str = "\u{E765}";
 }
 
 /// Icon font stack. Segoe Fluent Icons ships with Windows 11; the MDL2 font

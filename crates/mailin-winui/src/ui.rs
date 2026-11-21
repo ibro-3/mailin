@@ -258,6 +258,17 @@ pub fn icon(glyph: &str) -> Result<TextBlock> {
     Ok(block)
 }
 
+/// A Segoe Fluent Icons FontIcon for menu items and command bars (the icon
+/// slot takes an IconElement, not a TextBlock). Built from XAML because
+/// FontFamily has no activation factory in the filtered projection.
+pub fn font_icon(glyph: &str) -> Result<mailin_winui_sys::FontIcon> {
+    let escaped = mailin_core::html::escape(glyph);
+    load(&format!(
+        "<FontIcon xmlns=\"{XMLNS}\" Glyph=\"{escaped}\" FontFamily=\"{family}\" />",
+        family = design_tokens::ICON_FONT,
+    ))
+}
+
 /// An icon button with a label beside it. Used for the toolbar, where text
 /// keeps the action discoverable while the glyph speeds up recognition.
 pub fn icon_button(
