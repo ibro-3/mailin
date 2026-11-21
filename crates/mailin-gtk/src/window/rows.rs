@@ -250,30 +250,30 @@ pub(super) fn folder_row(folder: &Folder) -> gtk::ListBoxRow {
     // M3a-4: gio::Menu + PopoverMenu. System/virtual folders must not offer
     // Rename/Delete/Subscribe. Keyboard: Menu key / Shift+F10.
     let menu = gio::Menu::new();
-    menu.append(Some("New folder"), Some("win.new-folder"));
+    menu.append(Some("_New folder"), Some("win.new-folder"));
     let is_virtual = folder.id.is_virtual_ui();
     let is_system_role = folder.role != FolderRole::Other;
     let target = folder.id.0.to_string().to_variant();
     if !is_virtual && !is_system_role {
-        let item = gio::MenuItem::new(Some("Rename folder"), None);
+        let item = gio::MenuItem::new(Some("_Rename folder"), None);
         item.set_action_and_target_value(Some("win.rename-folder"), Some(&target));
         menu.append_item(&item);
-        let item = gio::MenuItem::new(Some("Delete folder"), None);
+        let item = gio::MenuItem::new(Some("_Delete folder"), None);
         item.set_action_and_target_value(Some("win.delete-folder"), Some(&target));
         menu.append_item(&item);
     }
     if !is_virtual {
-        let item = gio::MenuItem::new(Some("Properties"), None);
+        let item = gio::MenuItem::new(Some("_Properties"), None);
         item.set_action_and_target_value(Some("win.folder-properties"), Some(&target));
         menu.append_item(&item);
         if !is_system_role {
             // M3a-4: state-aware label (core `subscribed`).
             if folder.subscribed {
-                let item = gio::MenuItem::new(Some("Unsubscribe"), None);
+                let item = gio::MenuItem::new(Some("_Unsubscribe"), None);
                 item.set_action_and_target_value(Some("win.unsubscribe-folder"), Some(&target));
                 menu.append_item(&item);
             } else {
-                let item = gio::MenuItem::new(Some("Subscribe"), None);
+                let item = gio::MenuItem::new(Some("_Subscribe"), None);
                 item.set_action_and_target_value(Some("win.subscribe-folder"), Some(&target));
                 menu.append_item(&item);
             }
@@ -735,32 +735,32 @@ pub(super) fn attach_message_context_menu(
     let menu = gio::Menu::new();
 
     let respond = gio::Menu::new();
-    respond.append(Some("Reply"), Some("ctx.reply"));
-    respond.append(Some("Reply all"), Some("ctx.reply-all"));
-    respond.append(Some("Forward"), Some("ctx.forward"));
+    respond.append(Some("_Reply"), Some("ctx.reply"));
+    respond.append(Some("Reply _all"), Some("ctx.reply-all"));
+    respond.append(Some("_Forward"), Some("ctx.forward"));
     menu.append_section(None, &respond);
 
     let organize = gio::Menu::new();
-    organize.append(Some("Archive"), Some("ctx.archive"));
-    organize.append(Some("Move to folder…"), Some("ctx.move"));
-    organize.append(Some("Mark as junk"), Some("ctx.junk"));
+    organize.append(Some("_Archive"), Some("ctx.archive"));
+    organize.append(Some("_Move to folder…"), Some("ctx.move"));
+    organize.append(Some("Mark as _junk"), Some("ctx.junk"));
     menu.append_section(None, &organize);
 
     let state = gio::Menu::new();
     if seen {
-        state.append(Some("Mark as unread"), Some("ctx.unread"));
+        state.append(Some("Mark as _unread"), Some("ctx.unread"));
     } else {
-        state.append(Some("Mark as read"), Some("ctx.read"));
+        state.append(Some("Mark as _read"), Some("ctx.read"));
     }
     if flagged {
-        state.append(Some("Remove star"), Some("ctx.unflag"));
+        state.append(Some("Remove _star"), Some("ctx.unflag"));
     } else {
-        state.append(Some("Star"), Some("ctx.flag"));
+        state.append(Some("_Star"), Some("ctx.flag"));
     }
     menu.append_section(None, &state);
 
     let destructive = gio::Menu::new();
-    destructive.append(Some("Delete"), Some("ctx.delete"));
+    destructive.append(Some("_Delete"), Some("ctx.delete"));
     menu.append_section(None, &destructive);
 
     let group = gio::SimpleActionGroup::new();

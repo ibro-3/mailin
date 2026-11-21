@@ -555,15 +555,15 @@ impl MainWindow {
         // section, per the GNOME primary-menu pattern (S3).
         let overflow_menu = gio::Menu::new();
         let view_section = gio::Menu::new();
-        view_section.append(Some("Search in all mail"), Some("win.search-all-mail"));
-        view_section.append(Some("Search history"), Some("win.search-history"));
-        view_section.append(Some("Synchronize now"), Some("win.sync"));
-        view_section.append(Some("New message"), Some("win.compose"));
+        view_section.append(Some("Search in _all mail"), Some("win.search-all-mail"));
+        view_section.append(Some("Search _history"), Some("win.search-history"));
+        view_section.append(Some("_Synchronize now"), Some("win.sync"));
+        view_section.append(Some("_New message"), Some("win.compose"));
         overflow_menu.append_section(None, &view_section);
         let app_section = gio::Menu::new();
-        app_section.append(Some("Preferences"), Some("win.preferences"));
-        app_section.append(Some("Keyboard shortcuts"), Some("win.show-help-overlay"));
-        app_section.append(Some("About Mailin"), Some("win.about"));
+        app_section.append(Some("_Preferences"), Some("win.preferences"));
+        app_section.append(Some("_Keyboard shortcuts"), Some("win.show-help-overlay"));
+        app_section.append(Some("_About Mailin"), Some("win.about"));
         overflow_menu.append_section(None, &app_section);
         let overflow_button = gtk::MenuButton::builder()
             .icon_name("view-more-symbolic")
