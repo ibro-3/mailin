@@ -464,8 +464,8 @@ pub(super) fn outbox_entry_row(entry: &OutboxEntry, _now: i64) -> Result<Button>
 
     let line = ui::grid_row(&[(GridUnitType::Auto, 0.0), (GridUnitType::Star, 1.0)])?;
 
-    let state_text = entry.state.as_str().to_uppercase();
-    let state_label = ui::text(&state_text)?;
+    let state_text = entry.state.label();
+    let state_label = ui::text(state_text)?;
     // Use the active palette: the hardcoded light colors were unreadable
     // in the dark theme.
     let colors = design_tokens::tokens().colors;

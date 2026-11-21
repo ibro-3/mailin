@@ -870,8 +870,8 @@ pub(super) fn outbox_entry_row(entry: &OutboxEntry, _now: i64) -> gtk::ListBoxRo
 
     let line = gtk::Box::new(gtk::Orientation::Horizontal, 6);
 
-    let state_text = entry.state.as_str().to_uppercase();
-    let state_label = gtk::Label::new(Some(&state_text));
+    let state_text = entry.state.label();
+    let state_label = gtk::Label::new(Some(state_text));
     state_label.add_css_class("caption");
     match entry.state {
         OutboxState::Queued => state_label.add_css_class("accent"),
@@ -915,7 +915,7 @@ pub(super) fn outbox_entry_row(entry: &OutboxEntry, _now: i64) -> gtk::ListBoxRo
 
     outer.append(&column);
     row.set_child(Some(&outer));
-    let accessible = format!("Queued message, {}, {}", entry.state.as_str(), subject);
+    let accessible = format!("Outbox: {}, {}", entry.state.label(), subject);
     row.update_property(&[Property::Label(&accessible)]);
     row.set_tooltip_text(Some(&subject));
     row

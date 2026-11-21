@@ -450,6 +450,16 @@ impl OutboxState {
         }
     }
 
+    /// User-facing label, sentence case (the wire/store form is lowercase).
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Queued => "Queued",
+            Self::Sending => "Sending",
+            Self::Sent => "Sent",
+            Self::Failed => "Failed",
+        }
+    }
+
     pub fn from_store(value: &str) -> Self {
         match value {
             "sending" => Self::Sending,
