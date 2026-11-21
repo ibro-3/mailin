@@ -17,8 +17,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 use mailin_winui_sys::{
-    AutomationProperties, Button, ColumnDefinition, ComboBox, ComboBoxItem, FontWeight,
-    FrameworkElement, Grid, GridLength, GridUnitType, HorizontalAlignment, IButtonBase,
+    AutomationProperties, Button, ColumnDefinition, ComboBox, ComboBoxItem, ContentDialog,
+    FontWeight, FrameworkElement, Grid, GridLength, GridUnitType, HorizontalAlignment, IButtonBase,
     IContentControl, IControl, IItemsControl, IPanel, ISelector, ITextBox, IUIElement,
     KeyboardAccelerator, Orientation, RowDefinition, ScrollBarVisibility, ScrollViewer,
     SolidColorBrush, StackPanel, TextBlock, TextBox, TextWrapping, Thickness, VerticalAlignment,
@@ -52,6 +52,27 @@ pub fn keep_alive(window: &Window) -> u64 {
 pub fn release(id: u64) {
     if let Ok(mut windows) = WINDOWS.lock() {
         windows.retain(|(key, _)| *key != id);
+    }
+}
+
+/// Keep a modal dialog and its event subscriptions alive until the host
+/// window closes.
+///
+/// A `ContentDialog` shown with `ShowAsync` must outlive the call that shows
+/// it, and its `EventRevoker`s must not be dropped while a handler runs. The
+/// holder is released from the window's `Closed` handler — after every dialog
+/// handler has returned — so nothing is freed underneath a running callback.
+pub fn hold_dialog_until_closed(window: &Window, dialog: ContentDialog, revokers: Revokers) {
+    let holder = RefCell::new(Some(Rc::new((dialog, revokers))));
+    // Same self-owned subscription pattern as the top-level windows: the
+    // Closed handler keeps its own revoker set alive while it runs.
+    let closed_revokers = Revokers::default();
+    let closed_keepalive = closed_revokers.clone();
+    if let Ok(revoker) = window.Closed(move |_, _| {
+        holder.borrow_mut().take();
+        let _keepalive = &closed_keepalive;
+    }) {
+        closed_revokers.keep(revoker);
     }
 }
 
@@ -325,6 +346,23 @@ pub fn set_button_label(button: &Button, label: &str) -> Result<()> {
     let content = text(label)?;
     content.SetTextWrapping(TextWrapping::NoWrap)?;
     set_content(button, &content)
+}
+
+/// Update an icon-only button's glyph, accessible name and help text together.
+///
+/// State-toggling actions (read/unread, star/unstar) must keep their icon —
+/// replacing the content with a text label both overflows compact chrome and
+/// leaves the automation name announcing the opposite action.
+pub fn set_icon_button(
+    button: &Button,
+    glyph: &str,
+    accessible_name: &str,
+    help_text: &str,
+) -> Result<()> {
+    set_content(button, &icon(glyph)?)?;
+    AutomationProperties::SetName(button, accessible_name)?;
+    AutomationProperties::SetHelpText(button, help_text)?;
+    Ok(())
 }
 
 /// A text button tinted with the platform destructive colour, used for

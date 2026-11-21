@@ -199,6 +199,8 @@ impl MainWindow {
         let _ = ui::set_content(&dialog, &panel);
         let _ = dialog.SetPrimaryButtonText("Create");
         let _ = dialog.SetCloseButtonText("Cancel");
+        // Enter submits the new folder name.
+        let _ = dialog.SetDefaultButton(mailin_winui_sys::ContentDialogButton::Primary);
         let this_clone = this.clone();
         // EventRevoker unsubscribes on drop: keep the subscription alive for
         // as long as the dialog is shown, or the button is inert.
@@ -276,6 +278,8 @@ impl MainWindow {
         let _ = ui::set_content(&dialog, &panel);
         let _ = dialog.SetPrimaryButtonText("Rename");
         let _ = dialog.SetCloseButtonText("Cancel");
+        // Enter submits the new name.
+        let _ = dialog.SetDefaultButton(mailin_winui_sys::ContentDialogButton::Primary);
         let this_clone = this.clone();
         // Keep the subscription alive while the dialog is shown (dropping
         // the EventRevoker would unsubscribe the button immediately).
@@ -428,8 +432,12 @@ impl MainWindow {
             self.show_error(&format!("Could not lay out dialog: {error}"));
         });
         let info = format!(
-            "Name: {}\nRole: {:?}\nSubscribed: {}\nUnread: {}\nTotal messages: {}",
-            folder.name, folder.role, folder.subscribed, folder.unread_count, folder.message_count
+            "Name: {}\nRole: {}\nSubscribed: {}\nUnread: {}\nTotal messages: {}",
+            folder.name,
+            folder.role.label(),
+            if folder.subscribed { "Yes" } else { "No" },
+            folder.unread_count,
+            folder.message_count
         );
         let Some(msg) = self.require(ui::text(&info), "build dialog text") else {
             return;
@@ -440,6 +448,7 @@ impl MainWindow {
         let _ = ui::set_content(&dialog, &panel);
         let _ = dialog.SetCloseButtonText("Close");
         let _ = ui::set_xaml_root(&dialog, &xaml_root);
+        self.keep_dialog(dialog.clone());
         let _ = dialog.ShowAsync();
     }
 

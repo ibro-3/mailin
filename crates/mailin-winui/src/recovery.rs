@@ -45,6 +45,8 @@ pub fn present(
 
     let buttons = ui::stack_sm(Orientation::Horizontal)?;
     let retry = ui::button("Retry", Some("Retry"), None)?;
+    // The single primary action gets the accent treatment.
+    ui::accent_button(&retry)?;
     let folder = ui::button("Open data folder", Some("Open data folder"), None)?;
     let reset = ui::destructive_button(
         "Reset local cache…",
@@ -67,16 +69,26 @@ pub fn present(
         Some("Copy a redacted report for a bug report"),
     )?;
     ui::append(&root, &diagnostics)?;
-    let diagnostics_for_click = diagnostics.clone();
+    // Copy feedback is a status line, not a renamed button: the action keeps
+    // its verb label and can be used again.
+    let copy_status = ui::text("")?;
+    let _ = mailin_winui_sys::AutomationProperties::SetLiveSetting(
+        &copy_status,
+        mailin_winui_sys::AutomationLiveSetting::Polite,
+    );
+    ui::set_visible(&copy_status, false)?;
+    ui::append(&root, &copy_status)?;
     revokers.keep(ui::on_click(&diagnostics, {
         let error = error.to_owned();
+        let copy_status = copy_status.clone();
         move || {
             let report = match mailin_core::Paths::discover() {
                 Ok(paths) => mailin_core::support::build_startup_diagnostics(&paths, Some(&error)),
                 Err(path_error) => format!("Could not discover data paths: {path_error}\n"),
             };
             if platform::copy_to_clipboard(&report) {
-                let _ = ui::set_button_label(&diagnostics_for_click, "Copied to clipboard");
+                let _ = copy_status.SetText("Copied to clipboard");
+                let _ = ui::set_visible(&copy_status, true);
             }
         }
     })?);

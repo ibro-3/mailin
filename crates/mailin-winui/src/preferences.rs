@@ -160,6 +160,32 @@ pub fn show_preferences(
         Some("Restore every preference to its default value"),
     )?;
     ui::append(&advanced_panel, &reset_all)?;
+    // Inline confirmation. WinUI allows one ContentDialog per XamlRoot, and
+    // Preferences is itself a ContentDialog — a nested confirmation could
+    // fail to show and silently do nothing. Confirm in place instead.
+    let reset_confirm_panel = ui::stack_sm(mailin_winui_sys::Orientation::Vertical)?;
+    ui::set_visible(&reset_confirm_panel, false)?;
+    ui::append(
+        &reset_confirm_panel,
+        &ui::body_text(
+            "Every preference returns to its default value. Accounts, mail, templates and contacts are not affected.",
+        )?,
+    )?;
+    let reset_confirm_buttons = ui::stack_sm(mailin_winui_sys::Orientation::Horizontal)?;
+    let reset_confirm_yes = ui::destructive_button(
+        "Reset preferences",
+        Some("Confirm reset of all preferences"),
+        Some("Restore every preference to its default value"),
+    )?;
+    let reset_confirm_no = ui::button(
+        "Cancel",
+        Some("Cancel reset"),
+        Some("Keep the current preferences"),
+    )?;
+    ui::append(&reset_confirm_buttons, &reset_confirm_yes)?;
+    ui::append(&reset_confirm_buttons, &reset_confirm_no)?;
+    ui::append(&reset_confirm_panel, &reset_confirm_buttons)?;
+    ui::append(&advanced_panel, &reset_confirm_panel)?;
     ui::append(&main_panel, &advanced_panel)?;
 
     #[cfg(feature = "experimental")]
@@ -193,81 +219,57 @@ pub fn show_preferences(
         .SetXamlRoot(xaml_root)
         .context("could not attach the dialog to the window")?;
 
-    // Wire the reset-all-preferences button. Confirmation first; on success
-    // every preference is replaced by the defaults, installed and saved.
+    // Wire the reset-all-preferences button: an inline confirmation (one
+    // ContentDialog per XamlRoot — Preferences already occupies it), then on
+    // confirm every preference is replaced by the defaults, installed, saved
+    // and reflected in the open dialog's controls.
     events.keep(ui::on_click(&reset_all, {
+        let reset_confirm_panel = reset_confirm_panel.clone();
+        let reset_all = reset_all.clone();
+        move || {
+            let _ = ui::set_visible(&reset_confirm_panel, true);
+            let _ = ui::set_visible(&reset_all, false);
+        }
+    })?);
+    events.keep(ui::on_click(&reset_confirm_no, {
+        let reset_confirm_panel = reset_confirm_panel.clone();
+        let reset_all = reset_all.clone();
+        move || {
+            let _ = ui::set_visible(&reset_confirm_panel, false);
+            let _ = ui::set_visible(&reset_all, true);
+        }
+    })?);
+    events.keep(ui::on_click(&reset_confirm_yes, {
         let dialog = dialog.clone();
         let state = Arc::clone(state);
         let config = Arc::clone(&config);
         let paths = paths.clone();
-        let xaml_root = xaml_root.clone();
         let on_saved = Arc::clone(&on_saved);
-        // The confirmation's revoker joins the same set; clone the handle so
-        // the closure does not borrow `events` past the function body.
-        let confirm_events = events.clone();
+        let general = general.clone();
+        let sync = sync.clone();
+        let error_text = error_text.clone();
+        let reset_confirm_panel = reset_confirm_panel.clone();
+        let reset_all = reset_all.clone();
         move || {
-            let Ok(confirm) = mailin_winui_sys::ContentDialog::new() else {
-                return;
-            };
-            let Ok(title) = ui::text("Reset all preferences?") else {
-                return;
-            };
-            let title: windows_core::IInspectable = match title.cast::<windows_core::IInspectable>() {
-                Ok(title) => title,
-                Err(_) => return,
-            };
-            let _ = confirm.SetTitle(&title);
-            let Ok(panel) = ui::stack_sm(mailin_winui_sys::Orientation::Vertical) else {
-                return;
-            };
-            let _ = ui::margin_xl(&panel);
-            let Ok(body) = ui::body_text(
-                "Every preference returns to its default value. Accounts, mail, templates and contacts are not affected.",
-            ) else {
-                return;
-            };
-            let _ = ui::append(&panel, &body);
-            if ui::set_content(&confirm, &panel).is_err() {
+            let defaults = Config::default();
+            if let Err(error) = defaults.save(&paths) {
+                let _ = error_text.SetText(&format!("Could not save preferences: {error}"));
+                let _ = ui::set_visible(&error_text, true);
                 return;
             }
-            let _ = confirm.SetPrimaryButtonText("Reset preferences");
-            let _ = confirm.SetCloseButtonText("Cancel");
-            let _ = confirm.SetDefaultButton(mailin_winui_sys::ContentDialogButton::Close);
-            let Ok(element) = confirm.cast::<mailin_winui_sys::IUIElement>() else {
-                return;
-            };
-            if element.SetXamlRoot(&xaml_root).is_err() {
-                return;
+            if let Err(error) = state.mailin.install_config(defaults.clone()) {
+                tracing::warn!(%error, "could not install the reset configuration");
             }
-            let state = Arc::clone(&state);
-            let config = Arc::clone(&config);
-            let paths = paths.clone();
-            let dialog = dialog.clone();
-            let on_saved = Arc::clone(&on_saved);
-            // EventRevoker unsubscribes on drop: keep the confirmation's
-            // subscription alive, or the reset button is inert.
-            match confirm.PrimaryButtonClick({
-                move |_, _| {
-                    let defaults = Config::default();
-                    if defaults.save(&paths).is_err() {
-                        tracing::error!("could not write the reset configuration");
-                        return;
-                    }
-                    if let Err(error) = state.mailin.install_config(defaults.clone()) {
-                        tracing::warn!(%error, "could not install the reset configuration");
-                    }
-                    *config.write().unwrap_or_else(|err| err.into_inner()) = defaults.clone();
-                    apply_theme(defaults.ui.theme);
-                    on_saved();
-                    let _ = dialog.Hide();
-                }
-            }) {
-                Ok(revoker) => confirm_events.keep(revoker),
-                Err(error) => {
-                    tracing::warn!(%error, "could not wire the reset confirmation");
-                }
-            }
-            let _ = confirm.ShowAsync();
+            *config.write().unwrap_or_else(|err| err.into_inner()) = defaults.clone();
+            apply_theme(defaults.ui.theme);
+            // Reflect the defaults in the open dialog so its controls never
+            // show values that are no longer in effect.
+            apply_defaults_to_rows(&general, &sync, &defaults);
+            let _ = ui::set_visible(&error_text, false);
+            let _ = ui::set_visible(&reset_confirm_panel, false);
+            let _ = ui::set_visible(&reset_all, true);
+            on_saved();
+            let _ = dialog.Hide();
         }
     })?);
 
@@ -377,6 +379,95 @@ pub fn show_preferences(
         .ShowAsync()
         .context("could not show the preferences dialog")?;
     Ok(())
+}
+
+/// Reflect a configuration in the open dialog's controls (used after the
+/// reset-all confirmation so the rows never show stale values).
+fn apply_defaults_to_rows(general: &GeneralRows, sync: &SyncRows, config: &Config) {
+    ui::select_index(
+        &general.theme,
+        match config.ui.theme {
+            Theme::System => 0,
+            Theme::Light => 1,
+            Theme::Dark => 2,
+        },
+    );
+    ui::select_index(
+        &general.density,
+        match config.ui.message_list_density {
+            MessageListDensity::Comfortable => 0,
+            MessageListDensity::Cozy => 1,
+            MessageListDensity::Compact => 2,
+        },
+    );
+    ui::select_index(
+        &general.thread_mode,
+        match config.ui.thread_mode.normalized() {
+            mailin_core::config::ThreadMode::Flat => 1,
+            _ => 0,
+        },
+    );
+    let _ = general.html.SetIsOn(config.ui.html_enabled);
+    let _ = general
+        .remote_content
+        .SetIsOn(config.ui.remote_content_enabled);
+    ui::select_index(
+        &general.page_size,
+        match config.ui.page_size {
+            50 => 0,
+            100 => 1,
+            200 => 2,
+            500 => 3,
+            _ => 4,
+        },
+    );
+    let _ = general.mark_read.SetIsOn(config.ui.mark_read_on_open);
+    let _ = general.notifications.SetIsOn(config.ui.notifications);
+    let _ = general.quick_actions.SetIsOn(config.ui.quick_actions);
+    let switches = [
+        (QuickAction::Archive, &general.quick_action_archive),
+        (QuickAction::Delete, &general.quick_action_delete),
+        (QuickAction::Flag, &general.quick_action_flag),
+        (QuickAction::MarkRead, &general.quick_action_read),
+        (QuickAction::MarkUnread, &general.quick_action_unread),
+        (QuickAction::Junk, &general.quick_action_junk),
+    ];
+    for (action, switch) in switches {
+        let _ = switch.SetIsOn(config.ui.quick_action_items.contains(&action));
+    }
+    ui::select_index(
+        &sync.poll_interval,
+        match config.sync.poll_interval_secs {
+            15 => 0,
+            30 => 1,
+            60 => 2,
+            120 => 3,
+            300 => 4,
+            600 => 5,
+            _ => 6,
+        },
+    );
+    ui::select_index(
+        &sync.body_sync,
+        match config.sync.body_sync {
+            mailin_core::config::BodySyncPolicy::OnOpen => 0,
+            mailin_core::config::BodySyncPolicy::Eager => 1,
+        },
+    );
+    ui::select_index(
+        &sync.retention_days,
+        match config.sync.retention_days {
+            0 => 0,
+            30 => 1,
+            90 => 2,
+            180 => 3,
+            365 => 4,
+            730 => 5,
+            1095 => 6,
+            1825 => 7,
+            _ => 8,
+        },
+    );
 }
 
 fn apply_theme(theme: Theme) {

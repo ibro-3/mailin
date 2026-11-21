@@ -145,6 +145,10 @@ pub mod glyph {
     pub const CHEVRON_RIGHT: &str = "\u{E76C}";
     pub const CHEVRON_LEFT: &str = "\u{E76B}";
     pub const STAR: &str = "\u{E734}";
+    pub const STAR_FILLED: &str = "\u{E735}";
+    pub const REPLY_ALL: &str = "\u{E8C2}";
+    pub const MAIL_READ: &str = "\u{E8C3}"; // Read
+    pub const MAIL_UNREAD: &str = "\u{E8C4}"; // Unread
     pub const ATTACH: &str = "\u{E723}";
     pub const INBOX: &str = "\u{E8BD}";
     pub const SENT: &str = "\u{E724}";

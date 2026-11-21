@@ -354,6 +354,8 @@ impl MainWindow {
                 return;
             }
         };
+        // The details exist to be copied into a bug report: make them selectable.
+        let _ = body.SetIsTextSelectionEnabled(true);
         let scroll = ui::scroll(&body);
         match scroll.and_then(|viewer| ui::set_content(&dialog, &viewer)) {
             Ok(()) => {}
@@ -1500,6 +1502,12 @@ fn inject_find_script(document: &str, nonce: &str) -> String {
     }
 }
 
+/// Folder-pane visibility: an overlay the hamburger controls below the tablet
+/// breakpoint, always present at desktop widths.
+fn sidebar_visible(compact: bool, sidebar_open: bool) -> bool {
+    !compact || sidebar_open
+}
+
 /// Apply the three-pane / single-pane layout for the current width.
 ///
 /// Collapsing a child is not enough: a star column keeps its min width even
@@ -1537,8 +1545,9 @@ fn apply_pane_columns(
     };
 
     // Below the tablet breakpoint the folder pane is an overlay controlled by
-    // the hamburger, at any width. Above it the pane is always present.
-    let show_sidebar = compact && sidebar_open;
+    // the hamburger. At desktop widths the pane is always present — the old
+    // `compact && sidebar_open` hid it there with no hamburger to recover it.
+    let show_sidebar = sidebar_visible(compact, sidebar_open);
     ui::set_visible(sidebar_pane, show_sidebar)?;
     if show_sidebar {
         star(sidebar_column, MIN_SIDEBAR_WIDTH)?;
@@ -1918,7 +1927,7 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
     // carry the meaning. Text labels made this bar overflow narrow panes.
     let reply_button = ui::icon_only_button(design_tokens::glyph::SENT, "Reply")?;
     mailin_winui_sys::AutomationProperties::SetHelpText(&reply_button, "Reply to sender (Ctrl+R)")?;
-    let reply_all_button = ui::icon_only_button(design_tokens::glyph::SENT, "Reply all")?;
+    let reply_all_button = ui::icon_only_button(design_tokens::glyph::REPLY_ALL, "Reply all")?;
     mailin_winui_sys::AutomationProperties::SetHelpText(
         &reply_all_button,
         "Reply to all recipients (Ctrl+Shift+R)",
@@ -2899,4 +2908,21 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
         .context("could not initialize the reader web view")?;
     }
     Ok(window)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sidebar_visible;
+
+    #[test]
+    fn sidebar_is_always_present_at_desktop_widths() {
+        // Desktop (>= tablet breakpoint): the pane is not an overlay and the
+        // hamburger is hidden, so it must be visible regardless of the
+        // overlay toggle state.
+        assert!(sidebar_visible(false, false));
+        assert!(sidebar_visible(false, true));
+        // Compact: the hamburger-controlled overlay decides.
+        assert!(!sidebar_visible(true, false));
+        assert!(sidebar_visible(true, true));
+    }
 }

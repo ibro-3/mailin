@@ -829,17 +829,17 @@ impl MainWindow {
             let size_text = format::file_size(size);
             let size_block = ui::text(&size_text)?;
             if is_large {
-                let _ = size_block
-                    .SetForeground(&ui::solid_brush(design_tokens::Colors::default().error)?);
+                // Active palette, not the light default: the warning must stay
+                // readable in dark and high-contrast themes.
+                let _ = size_block.SetForeground(&design_tokens::tokens().error_brush()?);
             }
             ui::set_column(&size_block, 2)?;
             ui::append(&row, &size_block)?;
         }
 
         if is_large {
-            let warning = ui::text("⚠ Large file")?;
-            let _ =
-                warning.SetForeground(&ui::solid_brush(design_tokens::Colors::default().error)?);
+            let warning = ui::text("Large file")?;
+            let _ = warning.SetForeground(&design_tokens::tokens().error_brush()?);
             ui::set_column(&warning, 3)?;
             ui::append(&row, &warning)?;
         }
@@ -1154,13 +1154,31 @@ impl MainWindow {
     pub(super) fn update_actions(&self, message: &MessageHeader) {
         let seen = message.is_seen();
         let flagged = message.is_flagged();
-        let _ = ui::set_button_label(
+        // Glyph, accessible name and help text change together: the button
+        // keeps its icon and screen readers hear the action it will perform.
+        let _ = ui::set_icon_button(
             &self.widgets.read_button,
+            if seen {
+                design_tokens::glyph::MAIL_UNREAD
+            } else {
+                design_tokens::glyph::MAIL_READ
+            },
             if seen { "Mark unread" } else { "Mark read" },
+            if seen {
+                "Mark as unread"
+            } else {
+                "Mark as read"
+            },
         );
-        let _ = ui::set_button_label(
+        let _ = ui::set_icon_button(
             &self.widgets.flag_button,
+            if flagged {
+                design_tokens::glyph::STAR_FILLED
+            } else {
+                design_tokens::glyph::STAR
+            },
             if flagged { "Unstar" } else { "Star" },
+            if flagged { "Remove star" } else { "Add star" },
         );
     }
 

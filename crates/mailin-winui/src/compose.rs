@@ -21,12 +21,11 @@ use mailin_core::{Account, AccountId, ComposeAttachment, MessageHeader, Outgoing
 use mailin_winui_sys::{
     AutomationLiveSetting, AutomationProperties, DispatcherQueue, Grid, IControl,
     IFrameworkElement, IPanel, IUIElement, Orientation, StackPanel, TextBlock, ToggleSwitch,
-    Visibility, WebView2, Window,
+    WebView2, Window,
 };
 use windows_core::Interface;
 
 use crate::app::AppState;
-use crate::design_tokens;
 use crate::format;
 use crate::platform;
 use crate::ui;
@@ -441,72 +440,68 @@ pub fn present(
     )?;
     ui::append(&header, &format_btn)?;
 
-    // Format popover (using a StackPanel as a simple dropdown)
-    let format_popover = StackPanel::new().context("could not create format popover")?;
-    format_popover.SetOrientation(Orientation::Vertical)?;
-    ui::set_visible(&format_popover, false)?;
-    // A `StackPanel` is not a `Control`, so its background lives on `IPanel`.
-    format_popover
-        .cast::<IPanel>()?
-        .SetBackground(&ui::solid_brush(
-            design_tokens::Colors::default().on_accent,
-        )?)?;
-    ui::margin_all(&format_popover, 8.0)?;
-    // The popover drops out of the action bar when it is shown.
-    ui::set_row(&format_popover, 2)?;
-    ui::append(&root, &format_popover)?;
+    // Formatting lives in a real MenuFlyout: themed, light-dismissable and
+    // keyboard-navigable. The old StackPanel "popover" hardcoded a white
+    // background (unreadable in dark theme) and shared the action bar's grid
+    // row, overlapping the header.
+    let format_flyout =
+        mailin_winui_sys::MenuFlyout::new().context("could not create the formatting flyout")?;
+    format_flyout
+        .cast::<mailin_winui_sys::IFlyoutBase>()?
+        .SetPlacement(mailin_winui_sys::FlyoutPlacementMode::Bottom)?;
+    let mut link_item: Option<mailin_winui_sys::MenuFlyoutItem> = None;
 
     let formatting_actions = [
         ("Bold", "bold"),
         ("Italic", "italic"),
         ("Underline", "underline"),
-        ("Link", "link"),
-        ("Bulleted List", "insertUnorderedList"),
-        ("Numbered List", "insertOrderedList"),
+        ("Link…", "link"),
+        ("Bulleted list", "insertUnorderedList"),
+        ("Numbered list", "insertOrderedList"),
         ("Quote", "blockquote"),
         ("Heading", "h2"),
         ("Code", "pre"),
     ];
 
     for (label, cmd) in formatting_actions {
-        let btn = ui::button(label, Some(label), Some(label))?;
-        let cmd_str = cmd.to_string();
-        let webview_clone = webview.clone();
-        let popover_clone = format_popover.clone();
-        revokers.keep(ui::on_click(&btn, move || {
-            let script = if cmd_str == "link" {
-                "const url = prompt('Enter URL:'); if (url) document.execCommand('createLink', false, url);"
-            } else if cmd_str == "blockquote" {
-                "document.execCommand('formatBlock', false, 'blockquote');"
-            } else if cmd_str == "h2" {
-                "document.execCommand('formatBlock', false, 'h2');"
-            } else if cmd_str == "pre" {
-                "document.execCommand('formatBlock', false, 'pre');"
-            } else {
-                &format!("document.execCommand('{}', false);", cmd_str)
-            };
-            let _ = webview_clone.ExecuteScriptAsync(script);
-            // Close popover after action
-            let _ = ui::set_visible(&popover_clone, false);
-        })?);
-        ui::append(&format_popover, &btn)?;
+        let item = mailin_winui_sys::MenuFlyoutItem::new()
+            .context("could not create a formatting menu item")?;
+        item.SetText(label)?;
+        let item_base: mailin_winui_sys::MenuFlyoutItemBase = item
+            .cast()
+            .context("could not cast the formatting menu item")?;
+        if cmd == "link" {
+            // Script dialogs are disabled in the hardened WebView, so the old
+            // prompt() silently did nothing. The Link item is wired to a
+            // ContentDialog once the compose window exists (below).
+            link_item = Some(item);
+        } else {
+            let cmd_str = cmd.to_string();
+            let webview_clone = webview.clone();
+            revokers.keep(item.Click(move |_, _| {
+                let script = if cmd_str == "blockquote" {
+                    "document.execCommand('formatBlock', false, 'blockquote');"
+                } else if cmd_str == "h2" {
+                    "document.execCommand('formatBlock', false, 'h2');"
+                } else if cmd_str == "pre" {
+                    "document.execCommand('formatBlock', false, 'pre');"
+                } else {
+                    &format!("document.execCommand('{}', false);", cmd_str)
+                };
+                let _ = webview_clone.ExecuteScriptAsync(script);
+            })?);
+        }
+        format_flyout.Items()?.Append(&item_base)?;
     }
 
-    // Toggle format popover
-    let format_popover_for_toggle = format_popover.clone();
+    // Show the flyout below the Format button.
+    let format_flyout_for_btn = format_flyout.clone();
+    let format_btn_for_show = format_btn.clone();
     revokers.keep(ui::on_click(&format_btn, move || {
-        // `Visibility` lives on `IUIElement`, one interface up from the
-        // popover's primary interface.
-        let is_visible = format_popover_for_toggle
-            .cast::<IUIElement>()
-            .and_then(|element| element.Visibility())
-            .unwrap_or(Visibility::Collapsed)
-            == Visibility::Visible;
-        let _ = ui::set_visible(&format_popover_for_toggle, !is_visible);
-        // Position popover below the format button
-        if !is_visible && let Ok(element) = format_popover_for_toggle.cast::<IFrameworkElement>() {
-            let _ = element.SetMargin(POPOVER_MARGIN);
-        }
+        let _ = format_flyout_for_btn.ShowAt(
+            &format_btn_for_show,
+            mailin_winui_sys::Point { x: 0.0, y: 0.0 },
+        );
     })?);
 
     // HTML/Plain text toggle
@@ -600,6 +595,17 @@ pub fn present(
     // Publish the window so the dirty-title helper can reach it.
     *window_slot.borrow_mut() = Some(window.clone());
     update_title(dirty.load(Ordering::Relaxed));
+
+    // Wire the Link item now that the window (and its XamlRoot) exists.
+    if let Some(link_item) = link_item {
+        let window_for_link = window.clone();
+        let webview_for_link = webview.clone();
+        revokers.keep(link_item.Click(move |_, _| {
+            if let Err(failure) = link_dialog(&window_for_link, &webview_for_link) {
+                tracing::error!(%failure, "could not open the link dialog");
+            }
+        })?);
+    }
 
     // Rebuild attachments now that UI is ready
     rebuild_attachments(
@@ -1312,13 +1318,77 @@ pub fn present(
     Ok(window)
 }
 
-/// Margin that places the format popover below its button.
-const POPOVER_MARGIN: mailin_winui_sys::Thickness = mailin_winui_sys::Thickness {
-    left: 0.0,
-    top: 40.0,
-    right: 0.0,
-    bottom: 0.0,
-};
+/// Ask for a link URL in a ContentDialog and insert it at the editor's saved
+/// selection. The hardened WebView disables script dialogs, so `prompt()`
+/// cannot be used; the selection is saved before the dialog steals focus and
+/// restored by the insert script.
+fn link_dialog(window: &Window, webview: &WebView2) -> Result<()> {
+    let dialog =
+        mailin_winui_sys::ContentDialog::new().context("could not create the link dialog")?;
+    let title: windows_core::IInspectable = ui::text("Insert link")?.cast()?;
+    dialog.SetTitle(&title)?;
+    let url_entry = ui::text_box("https://example.com", Some("Link address"))?;
+    let panel = ui::stack_md(Orientation::Vertical)?;
+    ui::append(
+        &panel,
+        &ui::body_text("The link is applied to the selected text, or inserted at the cursor.")?,
+    )?;
+    ui::append(&panel, &ui::field("Address", &url_entry)?)?;
+    let dialog_error = ui::text("")?;
+    ui::set_visible(&dialog_error, false)?;
+    ui::append(&panel, &dialog_error)?;
+    ui::set_content(&dialog, &panel)?;
+    dialog.SetPrimaryButtonText("Insert")?;
+    dialog.SetCloseButtonText("Cancel")?;
+    dialog.SetDefaultButton(mailin_winui_sys::ContentDialogButton::Primary)?;
+    let root = ui::window_xaml_root(window)?;
+    ui::set_xaml_root(&dialog, &root)?;
+
+    // Remember the selection before the dialog takes focus.
+    let _ = webview.ExecuteScriptAsync("__mailinSaveRange();");
+
+    let webview = webview.clone();
+    let dialog_revokers = ui::Revokers::default();
+    dialog_revokers.keep(dialog.PrimaryButtonClick(move |sender, _| {
+        let url = ui::text_value(&url_entry).trim().to_owned();
+        // Only web links: javascript:, data: and friends have no place in mail.
+        if !(url.starts_with("https://")
+            || url.starts_with("http://")
+            || url.starts_with("mailto:"))
+        {
+            let _ =
+                dialog_error.SetText("Enter an address starting with https://, http:// or mailto:");
+            let _ = ui::set_visible(&dialog_error, true);
+            return;
+        }
+        let url_json = serde_json::to_string(&url).unwrap_or_else(|_| "\"\"".to_owned());
+        let script = format!(
+            "(function() {{ \
+                var selection = window.getSelection(); \
+                if (window.__mailinRange) {{ \
+                    selection.removeAllRanges(); \
+                    selection.addRange(window.__mailinRange); \
+                }} \
+                var url = {url_json}; \
+                if (selection && !selection.isCollapsed) {{ \
+                    document.execCommand('createLink', false, url); \
+                }} else {{ \
+                    var anchor = document.createElement('a'); \
+                    anchor.href = url; \
+                    anchor.textContent = url; \
+                    document.execCommand('insertHTML', false, anchor.outerHTML); \
+                }} \
+            }})();"
+        );
+        let _ = webview.ExecuteScriptAsync(&script);
+        if let Some(dialog) = sender.as_ref() {
+            let _ = dialog.Hide();
+        }
+    })?);
+    ui::hold_dialog_until_closed(window, dialog.clone(), dialog_revokers);
+    let _ = dialog.ShowAsync()?;
+    Ok(())
+}
 
 fn rebuild_attachments(
     list: &StackPanel,

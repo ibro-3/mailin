@@ -1,5 +1,6 @@
 //! PGP key manager: list, import, generate and delete keys for an account.
 
+use std::cell::RefCell;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -16,6 +17,7 @@ use crate::ui;
 /// Show the key manager for `account`.
 pub fn present(app: Arc<AppState>, account: AccountId, account_email: String) -> Result<Window> {
     let root = Grid::new().context("could not create the key manager layout")?;
+    ui::auto_row(&root)?;
     ui::auto_row(&root)?;
     ui::star_row(&root)?;
 
@@ -43,12 +45,15 @@ pub fn present(app: Arc<AppState>, account: AccountId, account_email: String) ->
     let error: TextBlock = ui::text("")?;
     ui::margin_horizontal(&error, 16.0)?;
     ui::set_visible(&error, false)?;
+    // Its own row: without this the error landed in row 0, on top of the
+    // header buttons.
+    ui::set_row(&error, 1)?;
     ui::append(&root, &error)?;
 
     let list = ui::stack_xs(Orientation::Vertical)?;
     ui::margin_lg(&list)?;
     let scroller = ui::scroll(&list)?;
-    ui::set_row(&scroller, 1)?;
+    ui::set_row(&scroller, 2)?;
     ui::append(&root, &scroller)?;
 
     let window = Window::new().context("could not create the key manager window")?;
@@ -185,20 +190,79 @@ fn populate(
         let error = error.clone();
         let events_for_populate = events.clone();
         let fingerprint = key.fingerprint.clone();
-        let click = ui::on_click(&delete, move || {
-            match app.mailin.delete_pgp_key(&account, &fingerprint) {
-                Ok(_) => {
-                    let _ = ui::set_visible(&error, false);
-                    let _ = populate(&list, &app, account, &window, &error, &events_for_populate);
+        let key_title = title.clone();
+        let click =
+            ui::on_click(&delete, move || {
+                // Deleting a key is irreversible (secret keys included): confirm
+                // first, naming the key that is about to go.
+                let app = Arc::clone(&app);
+                let list = list.clone();
+                let window_for_confirm = window.clone();
+                let window = window.clone();
+                let error = error.clone();
+                let events_for_populate = events_for_populate.clone();
+                let fingerprint = fingerprint.clone();
+                let detail = format!(
+                    "{key_title} ({fingerprint}) will be removed from this account. \
+                 Mail encrypted to this key can no longer be decrypted with it. \
+                 This cannot be undone."
+                );
+                if let Err(failure) = confirm_delete_key(&window_for_confirm, &detail, move || {
+                    match app.mailin.delete_pgp_key(&account, &fingerprint) {
+                        Ok(_) => {
+                            let _ = ui::set_visible(&error, false);
+                            let _ = populate(
+                                &list,
+                                &app,
+                                account,
+                                &window,
+                                &error,
+                                &events_for_populate,
+                            );
+                        }
+                        Err(failure) => {
+                            let _ = error.SetText(&format!("Could not delete the key: {failure}"));
+                            let _ = ui::set_visible(&error, true);
+                        }
+                    }
+                }) {
+                    tracing::error!(%failure, "could not open the key deletion confirmation");
                 }
-                Err(failure) => {
-                    let _ = error.SetText(&format!("Could not delete the key: {failure}"));
-                    let _ = ui::set_visible(&error, true);
-                }
-            }
-        })?;
+            })?;
         events.keep(click);
     }
+    Ok(())
+}
+
+/// Modal confirmation before a key is deleted. Cancel/Esc/close never calls
+/// `on_confirm`; confirming calls it exactly once. The dialog and its
+/// subscription are kept alive until the manager window closes.
+fn confirm_delete_key(
+    window: &Window,
+    detail: &str,
+    on_confirm: impl FnOnce() + 'static,
+) -> Result<()> {
+    let dialog = ContentDialog::new().context("could not create the confirmation")?;
+    let title: windows_core::IInspectable = ui::text("Delete this key?")?.cast()?;
+    dialog.SetTitle(&title)?;
+    let body = ui::text(detail)?;
+    ui::set_content(&dialog, &body)?;
+    dialog.SetPrimaryButtonText("Delete key")?;
+    dialog.SetCloseButtonText("Cancel")?;
+    // Safe default: Enter must not destroy a key.
+    dialog.SetDefaultButton(ContentDialogButton::Close)?;
+    let root = ui::window_xaml_root(window)?;
+    ui::set_xaml_root(&dialog, &root)?;
+
+    let callback = RefCell::new(Some(on_confirm));
+    let revokers = ui::Revokers::default();
+    revokers.keep(dialog.PrimaryButtonClick(move |_, _| {
+        if let Some(callback) = callback.borrow_mut().take() {
+            callback();
+        }
+    })?);
+    ui::hold_dialog_until_closed(window, dialog.clone(), revokers);
+    let _ = dialog.ShowAsync()?;
     Ok(())
 }
 
@@ -216,7 +280,10 @@ fn import_dialog(
     title_block.SetText(&format!("Import PGP key — {email}"))?;
     let title: windows_core::IInspectable = title_block.cast()?;
     dialog.SetTitle(&title)?;
-    let view = ui::text_box("Paste an armored public or secret key block", None)?;
+    let view = ui::text_box(
+        "Paste an armored public or secret key block",
+        Some("Armored key block"),
+    )?;
     view.SetAcceptsReturn(true)?;
     view.SetTextWrapping(TextWrapping::Wrap)?;
     ui::min_height(&view, 200.0)?;
@@ -226,6 +293,11 @@ fn import_dialog(
         &ui::body_text("Paste an armored public or secret key block.")?,
     )?;
     ui::append(&panel, &view)?;
+    // Validation feedback belongs inside the dialog: an error on the parent
+    // window would be hidden behind the modal.
+    let dialog_error = ui::text("")?;
+    ui::set_visible(&dialog_error, false)?;
+    ui::append(&panel, &dialog_error)?;
     ui::set_content(&dialog, &panel)?;
     dialog.SetPrimaryButtonText("Import")?;
     dialog.SetCloseButtonText("Cancel")?;
@@ -241,11 +313,14 @@ fn import_dialog(
     let events = events.to_owned();
     // The handler owns its own copy: the revoker set stays with this scope.
     let events_for_populate = events.clone();
-    events.keep(dialog.PrimaryButtonClick(move |sender, _| {
+    let window_for_hold = window.clone();
+    let dialog_revokers = ui::Revokers::default();
+    dialog_revokers.keep(dialog.PrimaryButtonClick(move |sender, _| {
         let armored = ui::text_value(&view);
         if armored.trim().is_empty() {
-            let _ = error.SetText("No key data provided");
-            let _ = ui::set_visible(&error, true);
+            let _ = dialog_error.SetText("No key data provided");
+            let _ = ui::set_visible(&dialog_error, true);
+            // Keep the dialog open so the user can paste a key.
             return;
         }
         let result = if armored.contains("PRIVATE KEY BLOCK") {
@@ -260,14 +335,16 @@ fn import_dialog(
                 let _ = populate(&list, &app, account, &window, &error, &events_for_populate);
             }
             Err(failure) => {
-                let _ = error.SetText(&format!("Could not import the key: {failure}"));
-                let _ = ui::set_visible(&error, true);
+                let _ = dialog_error.SetText(&format!("Could not import the key: {failure}"));
+                let _ = ui::set_visible(&dialog_error, true);
+                return;
             }
         }
         if let Some(dialog) = sender.as_ref() {
             let _ = dialog.Hide();
         }
     })?);
+    ui::hold_dialog_until_closed(&window_for_hold, dialog.clone(), dialog_revokers);
 
     let _ = dialog.ShowAsync()?;
     Ok(())
@@ -293,6 +370,11 @@ fn generate_dialog(
         &ui::body_text("The secret key is stored in the system keyring.")?,
     )?;
     ui::append(&panel, &ui::field("User ID", &entry)?)?;
+    // Progress and errors are shown inside the dialog: the parent window's
+    // status line is hidden behind the modal.
+    let dialog_status = ui::text("")?;
+    ui::set_visible(&dialog_status, false)?;
+    ui::append(&panel, &dialog_status)?;
     ui::set_content(&dialog, &panel)?;
     dialog.SetPrimaryButtonText("Generate")?;
     dialog.SetCloseButtonText("Cancel")?;
@@ -308,18 +390,25 @@ fn generate_dialog(
     let events = events.to_owned();
     // The handler owns its own copy: the revoker set stays with this scope.
     let events_for_populate = events.clone();
-    events.keep(dialog.PrimaryButtonClick(move |sender, _| {
+    let window_for_hold = window.clone();
+    let dialog_revokers = ui::Revokers::default();
+    dialog_revokers.keep(dialog.PrimaryButtonClick(move |sender, _| {
         let user_id = ui::text_value(&entry);
         if user_id.trim().is_empty() {
-            let _ = error.SetText("Enter a user ID (name and email)");
-            let _ = ui::set_visible(&error, true);
+            let _ = dialog_status.SetText("Enter a user ID (name and email)");
+            let _ = ui::set_visible(&dialog_status, true);
             return;
         }
         // RSA key generation for a three-subkey cert takes seconds: run it on
         // a worker (the GTK client does the same) so the dialog stays live.
+        // Disable Generate while it runs so a second click cannot start a
+        // second key generation.
         let dialog = sender.clone();
-        let _ = error.SetText("Generating key pair… this can take a few seconds.");
-        let _ = ui::set_visible(&error, true);
+        if let Some(dialog) = dialog.as_ref() {
+            let _ = dialog.SetIsPrimaryButtonEnabled(false);
+        }
+        let _ = dialog_status.SetText("Generating key pair… this can take a few seconds.");
+        let _ = ui::set_visible(&dialog_status, true);
         let app_for_worker = Arc::clone(&app);
         let account_for_worker = account;
         let user_id_for_worker = user_id.trim().to_owned();
@@ -328,36 +417,42 @@ fn generate_dialog(
         let window = window.clone();
         let error = error.clone();
         let events_for_populate = events_for_populate.clone();
+        let dialog_status_done = dialog_status.clone();
         crate::background::spawn_result(
             move || {
                 app_for_worker
                     .mailin
                     .generate_pgp_key(&account_for_worker, &user_id_for_worker)
             },
-            move |result| {
-                match result {
-                    Ok(Ok(key)) => {
-                        let _ = error.SetText(&format!("Generated key {}", key.fingerprint));
-                        let _ = ui::set_visible(&error, true);
-                        let _ =
-                            populate(&list, &app, account, &window, &error, &events_for_populate);
-                    }
-                    Ok(Err(failure)) => {
-                        let _ = error.SetText(&format!("Could not generate a key: {failure}"));
-                        let _ = ui::set_visible(&error, true);
-                    }
-                    Err(failed) => {
-                        let _ =
-                            error.SetText(&format!("Could not generate a key: {}", failed.message));
-                        let _ = ui::set_visible(&error, true);
+            move |result| match result {
+                Ok(Ok(key)) => {
+                    let _ = error.SetText(&format!("Generated key {}", key.fingerprint));
+                    let _ = ui::set_visible(&error, true);
+                    let _ = populate(&list, &app, account, &window, &error, &events_for_populate);
+                    if let Some(dialog) = dialog.as_ref() {
+                        let _ = dialog.Hide();
                     }
                 }
-                if let Some(dialog) = dialog.as_ref() {
-                    let _ = dialog.Hide();
+                Ok(Err(failure)) => {
+                    let _ =
+                        dialog_status_done.SetText(&format!("Could not generate a key: {failure}"));
+                    let _ = ui::set_visible(&dialog_status_done, true);
+                    if let Some(dialog) = dialog.as_ref() {
+                        let _ = dialog.SetIsPrimaryButtonEnabled(true);
+                    }
+                }
+                Err(failed) => {
+                    let _ = dialog_status_done
+                        .SetText(&format!("Could not generate a key: {}", failed.message));
+                    let _ = ui::set_visible(&dialog_status_done, true);
+                    if let Some(dialog) = dialog.as_ref() {
+                        let _ = dialog.SetIsPrimaryButtonEnabled(true);
+                    }
                 }
             },
         );
     })?);
+    ui::hold_dialog_until_closed(&window_for_hold, dialog.clone(), dialog_revokers);
 
     let _ = dialog.ShowAsync()?;
     Ok(())

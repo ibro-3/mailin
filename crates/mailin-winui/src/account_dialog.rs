@@ -14,8 +14,8 @@ use mailin_core::{
     Account, AccountId, AuthMethod, OAuth2Tokens, OAuthProvider, PendingAuthorization, Security,
 };
 use mailin_winui_sys::{
-    AutomationProperties, ComboBox, Grid, IFrameworkElement, IListViewBase, IPanel, PasswordBox,
-    TextBlock, TextBox, Window,
+    AutomationProperties, ComboBox, Grid, IFrameworkElement, IPanel, PasswordBox, TextBlock,
+    TextBox, Window,
 };
 use secrecy::SecretString;
 use windows_core::Interface;
@@ -334,13 +334,8 @@ pub fn present(
     )?;
     ui::append(&advanced_panel, &trust_heading)?;
     ui::append(&advanced_panel, &trust_desc)?;
-    let trust_list =
-        mailin_winui_sys::ListView::new().context("could not create the trust list")?;
-    trust_list
-        .cast::<IListViewBase>()?
-        .SetSelectionMode(mailin_winui_sys::ListViewSelectionMode::None)?;
-    ui::height(&trust_list, 120.0)?;
-    ui::append(&advanced_panel, &trust_list)?;
+    // The trusted-sender rows are built into `trust_container` below; an
+    // extra empty ListView here only rendered a dead 120 px box.
 
     // Contacts manager: per-account contacts for compose autocomplete.
     let contacts_heading = ui::subheading("Contacts")?;
@@ -349,13 +344,7 @@ pub fn present(
     )?;
     ui::append(&advanced_panel, &contacts_heading)?;
     ui::append(&advanced_panel, &contacts_desc)?;
-    let contacts_list =
-        mailin_winui_sys::ListView::new().context("could not create the contacts list")?;
-    contacts_list
-        .cast::<IListViewBase>()?
-        .SetSelectionMode(mailin_winui_sys::ListViewSelectionMode::None)?;
-    ui::height(&contacts_list, 120.0)?;
-    ui::append(&advanced_panel, &contacts_list)?;
+    // Contact rows are built into `contacts_container` below.
 
     let scroller = ui::scroll(&form)?;
     ui::set_row(&scroller, 1)?;
@@ -375,12 +364,16 @@ pub fn present(
     ui::margin_horizontal(&error, 20.0)?;
     ui::append(&footer_area, &error)?;
 
-    let footer = ui::stack_sm(mailin_winui_sys::Orientation::Horizontal)?;
-    ui::margin_lg(&footer)?;
+    // Right-aligned commit actions. A horizontal StackPanel measures children
+    // at their desired width, so a "stretching" spacer does nothing there; a
+    // star column absorbs the spare width instead (see ui::grid_row).
+    let footer = ui::grid_row(&[
+        (mailin_winui_sys::GridUnitType::Star, 1.0),
+        (mailin_winui_sys::GridUnitType::Auto, 0.0),
+        (mailin_winui_sys::GridUnitType::Auto, 0.0),
+    ])?;
+    ui::margin_horizontal(&footer, 16.0)?;
     ui::margin_vertical(&footer, 8.0)?;
-    let spacer = ui::text("")?;
-    ui::stretch_horizontal(&spacer)?;
-    ui::append(&footer, &spacer)?;
 
     let cancel = ui::button("Cancel", Some("Cancel"), Some("Cancel without saving"))?;
     let save = ui::button(
@@ -414,9 +407,14 @@ pub fn present(
         ui::append(&advanced_panel, remove)?;
     }
 
-    ui::append(&footer, &test)?;
+    // Test Connection stays in Advanced setup only: the footer is for the
+    // dialog's commit actions (Cancel + Save/Add). Appending `test` here as
+    // well would re-parent it out of Advanced — a XAML element has one visual
+    // parent — or fail the second append entirely.
     ui::append(&footer, &cancel)?;
+    ui::set_column(&cancel, 1)?;
     ui::append(&footer, &save)?;
+    ui::set_column(&save, 2)?;
     ui::append(&footer_area, &footer)?;
     ui::set_row(&footer_area, 2)?;
     ui::append(&root, &footer_area)?;
