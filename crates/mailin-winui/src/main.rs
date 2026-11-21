@@ -71,12 +71,6 @@ fn main() -> anyhow::Result<()> {
                 window::set_mailto_draft(draft);
                 break;
             }
-            if arg.starts_with("mailin:") {
-                // M4-I/J: deep-link activation payload (message/account open).
-                // Runtime handling is scaffolded; wire to window selection on Windows.
-                tracing::info!(%arg, "received mailin protocol activation");
-                break;
-            }
         }
         app::run()
     }

@@ -53,6 +53,19 @@
 
   <content_rating type="oars-1.1" />
 
+  <!-- Device support: a mail client needs a pointer/keyboard and a display
+       large enough for the three-pane layout; it adapts down to a single pane
+       on narrow windows. Screenshots are captured during the device pass. -->
+  <requires>
+    <display_length compare="ge">640</display_length>
+    <internet>always</internet>
+  </requires>
+  <supports>
+    <control>pointing</control>
+    <control>keyboard</control>
+    <control>touch</control>
+  </supports>
+
   <releases>
     <release version="0.1.0" date="2026-11-17">
       <description>

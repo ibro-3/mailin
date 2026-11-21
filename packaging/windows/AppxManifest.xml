@@ -44,20 +44,14 @@
             <uap3:Logo>Assets\Square44x44Logo.png</uap3:Logo>
           </uap3:Protocol>
         </uap3:Extension>
-        <!-- M4-J: deep-link activation (scaffold; handle mailin: in app activation). -->
-        <uap3:Extension Category="windows.protocol">
-          <uap3:Protocol Name="mailin">
-            <uap3:DisplayName>Mailin</uap3:DisplayName>
-          </uap3:Protocol>
-        </uap3:Extension>
       </Extensions>
     </Application>
   </Applications>
 
   <Capabilities>
     <rescap:Capability Name="runFullTrust" />
+    <!-- A mail client only makes outbound connections (IMAP/SMTP/OAuth); it
+         does not listen for inbound or private-network traffic. -->
     <uap:Capability Name="internetClient" />
-    <uap:Capability Name="internetClientServer" />
-    <uap:Capability Name="privateNetworkClientServer" />
   </Capabilities>
 </Package>
