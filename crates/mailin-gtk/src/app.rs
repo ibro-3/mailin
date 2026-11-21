@@ -189,7 +189,6 @@ fn show_startup_recovery(
         .title("Mailin")
         .default_width(620)
         .default_height(460)
-        .resizable(false)
         .build();
     let page = adw::StatusPage::builder()
         .icon_name("dialog-error-symbolic")
@@ -200,19 +199,32 @@ fn show_startup_recovery(
         ))
         .build();
 
-    let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    buttons.set_halign(gtk::Align::Center);
+    // One primary action (Retry) as a pill; the recovery alternatives sit in
+    // a secondary row below, with the destructive reset separated (D3).
     let retry = gtk::Button::with_label("Retry");
     retry.add_css_class("suggested-action");
+    retry.add_css_class("pill");
+    retry.set_halign(gtk::Align::Center);
+
+    let secondary = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    secondary.set_halign(gtk::Align::Center);
     let folder = gtk::Button::with_label("Open data folder");
-    let reset = gtk::Button::with_label("Reset local cache…");
-    reset.add_css_class("destructive-action");
+    folder.add_css_class("flat");
     let copy_diagnostics = gtk::Button::with_label("Copy diagnostics");
+    copy_diagnostics.add_css_class("flat");
+    let reset = gtk::Button::with_label("Reset local cache…");
+    reset.add_css_class("flat");
+    reset.add_css_class("destructive-action");
     let quit = gtk::Button::with_label("Quit");
-    for button in [&retry, &folder, &reset, &copy_diagnostics, &quit] {
-        buttons.append(button);
+    quit.add_css_class("flat");
+    for button in [&folder, &copy_diagnostics, &reset, &quit] {
+        secondary.append(button);
     }
-    page.set_child(Some(&buttons));
+
+    let layout = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    layout.append(&retry);
+    layout.append(&secondary);
+    page.set_child(Some(&layout));
     window.set_content(Some(&page));
     window.present();
 
