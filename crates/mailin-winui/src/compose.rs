@@ -529,7 +529,7 @@ pub fn present(
     let html_toggle = ToggleSwitch::new().context("could not create HTML toggle")?;
     html_toggle.SetIsOn(draft.html_body.is_some())?;
     html_toggle.SetOnContent(&ui::text("HTML")?)?;
-    html_toggle.SetOffContent(&ui::text("Plain Text")?)?;
+    html_toggle.SetOffContent(&ui::text("Plain text")?)?;
     ui::margin_left(&html_toggle, 8.0)?;
     ui::vertical_alignment_center(&html_toggle)?;
     ui::append(&header, &html_toggle)?;
