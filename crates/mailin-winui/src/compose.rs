@@ -93,16 +93,25 @@ pub fn present(
     // after the editor, so it is kept in a slot that the dirty helper can
     // reach once it exists.
     let window_slot: Rc<RefCell<Option<Window>>> = Rc::new(RefCell::new(None));
+    // The base title names the action (reply/forward/new) — 5.9.
+    let base_title: String = if draft.in_reply_to.is_some() || !draft.references.is_empty() {
+        "Reply".to_owned()
+    } else if !draft.subject.trim().is_empty() {
+        "Forward".to_owned()
+    } else {
+        "New message".to_owned()
+    };
     let update_title: Rc<dyn Fn(bool)> = {
         let window_slot = Rc::clone(&window_slot);
+        let base_title = base_title.clone();
         Rc::new(move |is_dirty: bool| {
             let title = if is_dirty {
-                "● New message"
+                format!("● {base_title}")
             } else {
-                "New message"
+                base_title.clone()
             };
             if let Some(window) = window_slot.borrow().as_ref() {
-                let _ = window.SetTitle(title);
+                let _ = window.SetTitle(&title);
             }
         })
     };
@@ -392,7 +401,15 @@ pub fn present(
     root.cast::<IFrameworkElement>()?.SetMinWidth(520.0)?;
 
     // M4-E: the title gets its own row so the action bar can stay compact.
-    let title = ui::heading2(&format!("New Message — {}", account.email))?;
+    // The title names the action (reply/forward/new) and the account (5.9).
+    let compose_kind = if draft.in_reply_to.is_some() || !draft.references.is_empty() {
+        "Reply"
+    } else if !draft.subject.trim().is_empty() {
+        "Forward"
+    } else {
+        "New message"
+    };
+    let title = ui::heading2(&format!("{compose_kind} — {}", account.email))?;
     ui::stretch_horizontal(&title)?;
     ui::margin_horizontal(&title, 16.0)?;
     ui::margin_vertical(&title, 8.0)?;
@@ -590,7 +607,7 @@ pub fn present(
     ui::append(&root, &scroller)?;
 
     let window = Window::new().context("could not create the compose window")?;
-    window.SetTitle("New message")?;
+    window.SetTitle(&base_title)?;
     window.SetContent(&root)?;
     crate::platform::apply_window_icon(&window);
     // Publish the window so the dirty-title helper can reach it.
