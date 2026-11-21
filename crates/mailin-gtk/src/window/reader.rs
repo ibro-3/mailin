@@ -1306,6 +1306,18 @@ impl MainWindow {
         } else {
             "Mark as read"
         }));
+        // The accessible name must follow the action, like the flag button —
+        // otherwise screen readers keep announcing "Mark as read" (R1).
+        {
+            let name = if seen {
+                "Mark as unread"
+            } else {
+                "Mark as read"
+            };
+            self.widgets
+                .read_button
+                .update_property(&[Property::Label(name)]);
+        }
         self.programmatic.set(false);
     }
 
@@ -1340,13 +1352,11 @@ impl MainWindow {
     }
 
     pub(super) fn toast(&self, text: &str) {
-        {
-            use gtk::accessible::Property;
-            self.widgets
-                .live_region
-                .update_property(&[Property::Label(text)]);
-        }
-        self.widgets.toast.add_toast(adw::Toast::new(text));
+        add_announced_toast(
+            &self.widgets.toast,
+            &self.widgets.live_region,
+            adw::Toast::new(text),
+        );
     }
 
     /// Return the mobile UI to the message list (folder switch, width
@@ -1367,25 +1377,32 @@ impl MainWindow {
         ok_label: &str,
         run: impl FnOnce() + 'static,
     ) {
-        let confirm = gtk::AlertDialog::builder()
-            .message(title)
-            .detail(detail)
+        // AdwAlertDialog gives the destructive response its red appearance and
+        // the standard heading/body layout; gtk::AlertDialog cannot style it.
+        let confirm = adw::AlertDialog::builder()
+            .heading(title)
+            .body(detail)
             .build();
-        confirm.set_buttons(&["Cancel", ok_label]);
-        confirm.set_cancel_button(0);
-        confirm.set_default_button(0);
+        confirm.add_responses(&[("cancel", "Cancel"), ("confirm", ok_label)]);
+        confirm.set_response_appearance("confirm", adw::ResponseAppearance::Destructive);
+        // Safe default: Enter must not destroy mail.
+        confirm.set_default_response(Some("cancel"));
+        confirm.set_close_response("cancel");
         let window = self.widgets.window.clone();
         let prior_focus = gtk::prelude::RootExt::focus(&window);
-        glib::spawn_future_local(async move {
-            let confirmed = matches!(confirm.choose_future(Some(&window)).await, Ok(1));
-            if confirmed {
+        let run = RefCell::new(Some(run));
+        confirm.connect_response(None, move |_dialog, response| {
+            if response == "confirm"
+                && let Some(run) = run.borrow_mut().take()
+            {
                 run();
             }
             // M3a-5: restore focus to the invoking control when possible.
-            if let Some(focus) = prior_focus {
+            if let Some(focus) = prior_focus.clone() {
                 let _ = focus.grab_focus();
             }
         });
+        confirm.present(Some(&window));
     }
 
     /// Enter or leave multi-select mode. Leaving clears the selection so the
@@ -1638,13 +1655,18 @@ impl MainWindow {
                 if in_trash {
                     let app = self.app.clone();
                     let toast = self.widgets.toast.clone();
+                    let live_region = self.widgets.live_region.clone();
                     self.confirm_destructive(
                         "Delete this message permanently?",
                         "The message will be deleted from the server and from local storage. This cannot be undone.",
                         "Delete",
                         move || {
                             app.engine.permanently_delete_messages(&ids);
-                            toast.add_toast(adw::Toast::new("Message deleted permanently"));
+                            add_announced_toast(
+                                &toast,
+                                &live_region,
+                                adw::Toast::new("Message deleted permanently"),
+                            );
                         },
                     );
                 } else {
@@ -1698,13 +1720,14 @@ impl MainWindow {
         };
         let app = self.app.clone();
         let toast = self.widgets.toast.clone();
+        let live_region = self.widgets.live_region.clone();
         self.confirm_destructive(
             "Empty Trash?",
             "All messages in Trash will be permanently deleted from the server and from local storage. This cannot be undone.",
             "Empty Trash",
             move || {
                 app.engine.empty_trash(account_id);
-                toast.add_toast(adw::Toast::new("Trash emptied"));
+                add_announced_toast(&toast, &live_region, adw::Toast::new("Trash emptied"));
             },
         );
     }
@@ -1741,6 +1764,7 @@ impl MainWindow {
         let noun = mailin_core::plural_noun(count, "queued message", "queued messages");
         let app = self.app.clone();
         let toast = self.widgets.toast.clone();
+        let live_region = self.widgets.live_region.clone();
         self.confirm_destructive(
             &format!("Discard {count} {noun}?"),
             "The queued mail will be removed from the outbox without being sent. This cannot be undone.",
@@ -1749,7 +1773,7 @@ impl MainWindow {
                 for id in ids {
                     app.engine.cancel_outbox(account_id, id);
                 }
-                toast.add_toast(adw::Toast::new("Discarding…"));
+                add_announced_toast(&toast, &live_region, adw::Toast::new("Discarding…"));
             },
         );
     }

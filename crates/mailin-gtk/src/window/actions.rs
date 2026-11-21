@@ -97,7 +97,7 @@ impl MainWindow {
                 Some(&param.to_variant()),
             );
         });
-        self.widgets.toast.add_toast(toast);
+        add_announced_toast(&self.widgets.toast, &self.widgets.live_region, toast);
     }
 
     /// Undo a folder-moving action: move each message back to its source
@@ -323,28 +323,29 @@ impl MainWindow {
             this.toast("This folder cannot be deleted");
             return;
         }
-        let confirm = gtk::AlertDialog::builder()
-            .modal(true)
-            .message(format!("Delete “{}”?", folder.name))
-            .detail("This removes the folder from the server. Messages inside it may be deleted as well.")
+        let confirm = adw::AlertDialog::builder()
+            .heading(format!("Delete “{}”?", folder.name))
+            .body("This removes the folder from the server. Messages inside it may be deleted as well.")
             .build();
-        confirm.set_buttons(&["Cancel", "Delete"]);
-        confirm.set_cancel_button(0);
-        confirm.set_default_button(0);
+        confirm.add_responses(&[("cancel", "Cancel"), ("delete", "Delete")]);
+        confirm.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
+        confirm.set_default_response(Some("cancel"));
+        confirm.set_close_response("cancel");
 
         let app = this.app.clone();
         let this = Rc::clone(&this);
         let prior_focus = gtk::prelude::RootExt::focus(&this.widgets.window);
-        glib::spawn_future_local(async move {
-            let response = confirm.choose_future(Some(&this.widgets.window)).await;
-            if response == Ok(1) {
+        let window = this.widgets.window.clone();
+        confirm.connect_response(None, move |_dialog, response| {
+            if response == "delete" {
                 app.engine.delete_folder(folder_id);
                 this.refresh_folders();
             }
-            if let Some(focus) = prior_focus {
+            if let Some(focus) = prior_focus.clone() {
                 let _ = focus.grab_focus();
             }
         });
+        confirm.present(Some(&window));
     }
 
     pub(super) fn subscribe_folder(this: Rc<Self>, folder_id: String, subscribe: bool) {

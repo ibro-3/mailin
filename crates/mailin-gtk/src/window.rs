@@ -808,6 +808,9 @@ impl MainWindow {
         remote_text.set_xalign(0.0);
         remote_text.set_hexpand(true);
         remote_text.set_wrap(true);
+        // Announce the block when the prompt is revealed: a privacy condition
+        // the user must know about, not just see (R2).
+        remote_text.set_accessible_role(gtk::AccessibleRole::Alert);
         let remote_once = gtk::Button::with_label("Load once");
         remote_once.add_css_class("flat");
         let remote_trust = gtk::Button::with_label("Always allow sender");
@@ -1316,6 +1319,18 @@ impl MainWindow {
     /// keeps the window alive for the (single, process length) window
     /// lifetime; the event pump stops as soon as the window is closed.
     fn connect(this: &Rc<Self>) {
+        // Keep the header buttons' sensitivity in step with their actions so
+        // they grey out exactly when the menu items do (S4).
+        for (button, action) in [
+            (&this.widgets.archive_button, "archive"),
+            (&this.widgets.junk_button, "junk"),
+            (&this.widgets.trash_button, "delete"),
+        ] {
+            if let Some(action) = this.widgets.window.lookup_action(action) {
+                action.bind_property("enabled", button, "sensitive").build();
+            }
+        }
+
         this.widgets.window.connect_close_request({
             let closed = Rc::clone(&this.closed);
             let this = Rc::clone(this);
@@ -1595,17 +1610,30 @@ impl MainWindow {
             application.add_action(&archive);
         }
 
+        // Route through the window actions so the buttons honor the same
+        // context-sensitivity as the menu items (e.g. Archive is disabled
+        // inside Archive/Trash) — S4. A direct method call would stay
+        // clickable even when the action is greyed out.
         this.widgets.archive_button.connect_clicked({
             let this = Rc::clone(this);
-            move |_| this.archive_selected()
+            move |_| {
+                let _ =
+                    gtk::prelude::WidgetExt::activate_action(&this.widgets.window, "archive", None);
+            }
         });
         this.widgets.junk_button.connect_clicked({
             let this = Rc::clone(this);
-            move |_| this.mark_selected_junk(true)
+            move |_| {
+                let _ =
+                    gtk::prelude::WidgetExt::activate_action(&this.widgets.window, "junk", None);
+            }
         });
         this.widgets.trash_button.connect_clicked({
             let this = Rc::clone(this);
-            move |_| this.delete_selected(false)
+            move |_| {
+                let _ =
+                    gtk::prelude::WidgetExt::activate_action(&this.widgets.window, "delete", None);
+            }
         });
 
         this.widgets.bulk_read.connect_clicked({
@@ -2575,6 +2603,23 @@ impl MainWindow {
             glib::ControlFlow::Continue
         });
     }
+}
+
+/// Add a toast and mirror its title to the window's Status live region.
+///
+/// `AdwToast` is not announced by screen readers on its own; every toast —
+/// especially the undo toasts after destructive actions — must go through
+/// here so the feedback is heard, not just seen (X2).
+pub(super) fn add_announced_toast(
+    overlay: &adw::ToastOverlay,
+    live_region: &gtk::Label,
+    toast: adw::Toast,
+) {
+    use gtk::accessible::Property;
+    if let Some(title) = toast.title() {
+        live_region.update_property(&[Property::Label(title.as_str())]);
+    }
+    overlay.add_toast(toast);
 }
 
 mod accounts;

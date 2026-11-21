@@ -156,7 +156,11 @@ impl MainWindow {
     pub fn open_compose_new(&self) {
         let Some(account_id) = self.selection.borrow().account else {
             let hint = self.no_account_hint();
-            self.widgets.toast.add_toast(adw::Toast::new(hint));
+            add_announced_toast(
+                &self.widgets.toast,
+                &self.widgets.live_region,
+                adw::Toast::new(hint),
+            );
             return;
         };
         // Reading the account asks the keyring for its credentials: the
@@ -215,17 +219,27 @@ impl MainWindow {
         let parent = self.widgets.window.clone().upcast::<gtk::Window>();
         let toast = self.widgets.toast.clone();
         let toast_for_close = self.widgets.toast.clone();
+        let live_region = self.widgets.live_region.clone();
+        let live_region_for_close = self.widgets.live_region.clone();
         compose::present(
             &parent,
             Rc::clone(&self.app),
             account,
             draft,
             move || {
-                toast.add_toast(adw::Toast::new("Message queued in the outbox"));
+                add_announced_toast(
+                    &toast,
+                    &live_region,
+                    adw::Toast::new("Message queued in the outbox"),
+                );
             },
             move |draft_saved| {
                 if draft_saved {
-                    toast_for_close.add_toast(adw::Toast::new("Draft saved"));
+                    add_announced_toast(
+                        &toast_for_close,
+                        &live_region_for_close,
+                        adw::Toast::new("Draft saved"),
+                    );
                 }
             },
         )
@@ -237,7 +251,11 @@ impl MainWindow {
     pub fn open_compose_loading(&self, draft: OutgoingMessage) {
         let Some(account_id) = self.selection.borrow().account else {
             let hint = self.no_account_hint();
-            self.widgets.toast.add_toast(adw::Toast::new(hint));
+            add_announced_toast(
+                &self.widgets.toast,
+                &self.widgets.live_region,
+                adw::Toast::new(hint),
+            );
             return;
         };
         let mailin = std::sync::Arc::clone(&self.app.mailin);
