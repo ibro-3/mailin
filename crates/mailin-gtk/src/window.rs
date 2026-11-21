@@ -981,7 +981,7 @@ impl MainWindow {
 
         // ------------------------------------------------------- empty state
         // Onboarding card: one primary action and nothing else (C1).
-        let empty_add = gtk::Button::with_label("Add Account…");
+        let empty_add = gtk::Button::with_label("Add account…");
         empty_add.add_css_class("suggested-action");
         empty_add.add_css_class("pill");
         empty_add.set_halign(gtk::Align::Center);

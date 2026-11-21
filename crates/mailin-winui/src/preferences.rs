@@ -839,7 +839,7 @@ fn create_accounts_section(
     let rows = ui::stack_sm(mailin_winui_sys::Orientation::Vertical)?;
     fill_account_rows(&rows, state, xaml_root, events.clone(), &on_remove)?;
 
-    let add = ui::button("Add Account…", Some("Add account"), None)?;
+    let add = ui::button("Add account…", Some("Add account"), None)?;
     ui::append(&panel, &add)?;
     let add_rows = rows.clone();
     let add_state = Arc::clone(state);
@@ -909,7 +909,7 @@ fn create_encryption_section(state: &Arc<AppState>, events: &ui::Revokers) -> Re
         ui::append(&row, &labels)?;
 
         let manage = ui::button(
-            "Manage Keys",
+            "Manage keys",
             Some(&format!("Manage PGP keys for {}", account.email)),
             Some("Open the key manager for this account"),
         )?;
@@ -1044,7 +1044,7 @@ fn create_support_section(
 
     let backup = ui::button(
         "Back up local data…",
-        Some("Back up local data"),
+        Some("Back up local data…"),
         Some("Save a zip of the local mail cache and preferences (no passwords)"),
     )?;
     events.keep(ui::on_click(&backup, {

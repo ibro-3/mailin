@@ -132,13 +132,13 @@ impl ShortcutEntry {
 /// registered from.
 pub(super) fn build_shortcuts_window(parent: &adw::ApplicationWindow) -> gtk::ShortcutsWindow {
     let shortcuts = gtk::ShortcutsWindow::builder()
-        .title("Keyboard Shortcuts")
+        .title("Keyboard shortcuts")
         .modal(true)
         .transient_for(parent)
         .build();
 
     let section = gtk::ShortcutsSection::builder()
-        .title("Mailin Keyboard Shortcuts")
+        .title("Keyboard shortcuts")
         .max_height(300)
         .build();
 
@@ -251,15 +251,15 @@ pub(super) fn folder_row(folder: &Folder) -> gtk::ListBoxRow {
     // M3a-4: gio::Menu + PopoverMenu. System/virtual folders must not offer
     // Rename/Delete/Subscribe. Keyboard: Menu key / Shift+F10.
     let menu = gio::Menu::new();
-    menu.append(Some("New Folder"), Some("win.new-folder"));
+    menu.append(Some("New folder"), Some("win.new-folder"));
     let is_virtual = folder.id.is_virtual_ui();
     let is_system_role = folder.role != FolderRole::Other;
     let target = folder.id.0.to_string().to_variant();
     if !is_virtual && !is_system_role {
-        let item = gio::MenuItem::new(Some("Rename Folder"), None);
+        let item = gio::MenuItem::new(Some("Rename folder"), None);
         item.set_action_and_target_value(Some("win.rename-folder"), Some(&target));
         menu.append_item(&item);
-        let item = gio::MenuItem::new(Some("Delete Folder"), None);
+        let item = gio::MenuItem::new(Some("Delete folder"), None);
         item.set_action_and_target_value(Some("win.delete-folder"), Some(&target));
         menu.append_item(&item);
     }

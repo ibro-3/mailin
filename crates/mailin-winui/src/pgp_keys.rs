@@ -28,12 +28,12 @@ pub fn present(app: Arc<AppState>, account: AccountId, account_email: String) ->
     ui::stretch_horizontal(&title)?;
     ui::append(&header, &title)?;
     let import = ui::button(
-        "Import",
+        "Import…",
         Some("Import key"),
         Some("Import an armored public or secret key"),
     )?;
     let generate = ui::button(
-        "Generate",
+        "Generate…",
         Some("Generate key"),
         Some("Generate a new key pair for this account"),
     )?;

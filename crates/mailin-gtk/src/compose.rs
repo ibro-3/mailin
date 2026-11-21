@@ -294,12 +294,12 @@ pub fn present(
 
     let base_title = if draft.in_reply_to.is_some() || !draft.references.is_empty() {
         if draft.subject.trim().is_empty() {
-            "New Message".to_owned()
+            "New message".to_owned()
         } else {
             draft.subject.trim().to_owned()
         }
     } else if draft.subject.trim().is_empty() {
-        "New Message".to_owned()
+        "New message".to_owned()
     } else {
         // Forward or edited draft with subject
         draft.subject.trim().to_owned()
@@ -324,7 +324,7 @@ pub fn present(
     send.set_tooltip_text(Some("Send (Ctrl+Enter)"));
     header.pack_end(&send);
 
-    let save = gtk::Button::with_label("Save Draft");
+    let save = gtk::Button::with_label("Save draft");
     save.set_tooltip_text(Some("Save draft (Ctrl+S, auto-saves every 30 seconds)"));
     save.add_css_class("flat");
     header.pack_end(&save);
@@ -499,7 +499,7 @@ pub fn present(
         ("Underline", "format-text-underline-symbolic", "underline"),
         ("Link", "insert-link-symbolic", "link"),
         (
-            "Bulleted List",
+            "Bulleted list",
             "format-list-bulleted-symbolic",
             "insertUnorderedList",
         ),

@@ -54,7 +54,7 @@ pub(super) fn queue_attachment(
 
 /// Start saving an attachment, downloading the body first when only metadata
 /// was cached by an older version. If `target_dir` is set, save there instead
-/// of prompting (used by "Download all" and queued completions).
+/// of prompting (used by "Download all…" and queued completions).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn request_save_attachment(
     app: Rc<AppState>,

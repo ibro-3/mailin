@@ -1784,8 +1784,8 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
     let welcome_title = ui::heading("Welcome to Mailin", Some(28.0), Some(700), Some(1))?;
     let welcome_body = ui::text("Add a mail account to read and send mail.")?;
     let welcome_add = ui::button(
-        "Add Account…",
-        Some("Add Account"),
+        "Add account…",
+        Some("Add account"),
         Some("Add a new mail account"),
     )?;
     ui::accent_button(&welcome_add)?;
@@ -1884,7 +1884,7 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
             "Unstar",
             "Move to folder…",
             "Archive",
-            "Move to Trash",
+            "Move to trash",
             "Clear selection",
         ],
         0,

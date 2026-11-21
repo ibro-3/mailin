@@ -99,7 +99,7 @@ pub fn present(
             let title = if is_dirty {
                 "● New Message"
             } else {
-                "New Message"
+                "New message"
             };
             if let Some(window) = window_slot.borrow().as_ref() {
                 let _ = window.SetTitle(title);
@@ -423,8 +423,8 @@ pub fn present(
         Some("Attach files to this message"),
     )?;
     let save = ui::button(
-        "Save Draft",
-        Some("Save Draft"),
+        "Save draft",
+        Some("Save draft"),
         Some("Save draft (auto-saves every 30 seconds)"),
     )?;
     let send = ui::button("Send", Some("Send"), Some("Send message (Ctrl+Enter)"))?;
@@ -590,7 +590,7 @@ pub fn present(
     ui::append(&root, &scroller)?;
 
     let window = Window::new().context("could not create the compose window")?;
-    window.SetTitle("New Message")?;
+    window.SetTitle("New message")?;
     window.SetContent(&root)?;
     // Publish the window so the dirty-title helper can reach it.
     *window_slot.borrow_mut() = Some(window.clone());

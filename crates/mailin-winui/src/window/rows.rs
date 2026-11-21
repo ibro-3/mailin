@@ -143,7 +143,7 @@ pub(super) fn folder_row(folder: &Folder, this: &Rc<MainWindow>) -> Result<Butto
 
     // New Folder
     let new_folder_item = MenuFlyoutItem::new()?;
-    new_folder_item.SetText("New Folder")?;
+    new_folder_item.SetText("New folder")?;
     let this_clone = this.clone();
     let new_folder_revoker = new_folder_item.Click(move |_, _| {
         this_clone.new_folder_action();
@@ -157,7 +157,7 @@ pub(super) fn folder_row(folder: &Folder, this: &Rc<MainWindow>) -> Result<Butto
     if mailin_core::folder_is_user_managed(folder) {
         // Rename Folder
         let rename_item = MenuFlyoutItem::new()?;
-        rename_item.SetText("Rename Folder")?;
+        rename_item.SetText("Rename folder")?;
         let this_clone = this.clone();
         let folder_id_clone = folder_id.clone();
         let rename_revoker = rename_item.Click(move |_, _| {
@@ -168,7 +168,7 @@ pub(super) fn folder_row(folder: &Folder, this: &Rc<MainWindow>) -> Result<Butto
 
         // Delete Folder
         let delete_item = MenuFlyoutItem::new()?;
-        delete_item.SetText("Delete Folder")?;
+        delete_item.SetText("Delete folder")?;
         let this_clone = this.clone();
         let folder_id_clone = folder_id.clone();
         let delete_revoker = delete_item.Click(move |_, _| {
@@ -635,7 +635,7 @@ const SHORTCUT_HELP: &[ShortcutHelpEntry] = &[
 
 pub(super) fn build_shortcuts_window(xaml_root: &XamlRoot) -> Result<ContentDialog> {
     let dialog = ContentDialog::new().context("could not create shortcuts dialog")?;
-    dialog.SetTitle(&ui::text("Keyboard Shortcuts")?)?;
+    dialog.SetTitle(&ui::text("Keyboard shortcuts")?)?;
     dialog.SetPrimaryButtonText("Close")?;
     dialog.SetDefaultButton(ContentDialogButton::Primary)?;
     ui::set_xaml_root(&dialog, xaml_root)?;
@@ -661,7 +661,6 @@ pub(super) fn build_shortcuts_window(xaml_root: &XamlRoot) -> Result<ContentDial
     let content = ui::load::<StackPanel>(&format!(
         r#"<StackPanel xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
                     Orientation="Vertical" Spacing="8" Margin="24,16,24,24">
-            <TextBlock Text="Mailin Keyboard Shortcuts" FontSize="18" FontWeight="SemiBold" Margin="0,0,0,8"/>
             <StackPanel Orientation="Vertical" Spacing="4">
                 {rows}
                 <TextBlock Text="Ctrl+Shift+P opens Preferences: this build has no Ctrl+, chord." FontSize="12" Opacity="0.7" TextWrapping="Wrap"/>

@@ -135,11 +135,11 @@ pub fn present(
 ) -> Result<Window> {
     let (title_text, subtitle_text, save_label) = match mode {
         AccountDialogMode::Add => (
-            "Add Account",
+            "Add account",
             "Connect an IMAP and SMTP mailbox",
-            "Add Account",
+            "Add account",
         ),
-        AccountDialogMode::Edit => ("Edit Account", "Update account settings", "Save Changes"),
+        AccountDialogMode::Edit => ("Edit account", "Update account settings", "Save changes"),
     };
 
     let revokers = ui::Revokers::default();
@@ -176,7 +176,7 @@ pub fn present(
     ui::append(&form, &password_field)?;
 
     // Passive guidance about the detected provider or guessed hosts, kept on
-    // the primary path so "Add Account" is never a blind action.
+    // the primary path so "Add account" is never a blind action.
     let provider_preset = ui::combo(&email_provider_labels(), 0, Some("Email provider"))?;
     let provider_preset_field = ui::field("Email provider", &provider_preset)?;
     ui::set_visible(&provider_preset_field, mode == AccountDialogMode::Add)?;
@@ -220,8 +220,8 @@ pub fn present(
 
     // Connection testing is an advanced action, not a primary footer button.
     let test = ui::button(
-        "Test Connection",
-        Some("Test Connection"),
+        "Test connection",
+        Some("Test connection"),
         Some("Test IMAP and SMTP connection"),
     )?;
     ui::append(&advanced_panel, &test)?;
@@ -396,8 +396,8 @@ pub fn present(
                 &ui::body_text("Removing an account also deletes its local mail cache.")?,
             )?;
             Some(ui::destructive_button(
-                "Remove Account",
-                Some("Remove Account"),
+                "Remove account",
+                Some("Remove account"),
                 Some("Permanently delete this account and all its data"),
             )?)
         }
@@ -1455,7 +1455,7 @@ fn new_contact_dialog(
     let (title, save_label) = if is_edit {
         ("Edit Contact", "Save")
     } else {
-        ("New Contact", "Add")
+        ("New contact", "Add")
     };
 
     let dialog = mailin_winui_sys::ContentDialog::new()?;

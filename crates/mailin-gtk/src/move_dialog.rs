@@ -47,7 +47,7 @@ fn show_inner(
     accounts: Option<&[Account]>,
     on_pick: impl Fn(FolderId) + 'static,
 ) {
-    let title = adw::WindowTitle::new("Move to Folder", "");
+    let title = adw::WindowTitle::new("Move to folder", "");
     let header = adw::HeaderBar::new();
     header.set_title_widget(Some(&title));
 

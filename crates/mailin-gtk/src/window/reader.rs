@@ -1731,7 +1731,7 @@ impl MainWindow {
         self.confirm_destructive(
             "Empty Trash?",
             "All messages in Trash will be permanently deleted from the server and from local storage. This cannot be undone.",
-            "Empty Trash",
+            "Empty trash",
             move || {
                 app.engine.empty_trash(account_id);
                 add_announced_toast(&toast, &live_region, adw::Toast::new("Trash emptied"));

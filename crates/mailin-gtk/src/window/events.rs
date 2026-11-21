@@ -267,9 +267,9 @@ impl MainWindow {
         let show_outbox = self.selection.borrow().show_outbox;
         let menu = gio::Menu::new();
         menu.append(Some("Archive"), Some("win.archive"));
-        menu.append(Some("Move to Trash"), Some("win.delete"));
+        menu.append(Some("Move to trash"), Some("win.delete"));
         menu.append(Some("Move to Folder…"), Some("win.move"));
-        menu.append(Some("Mark as Junk"), Some("win.junk"));
+        menu.append(Some("Mark as junk"), Some("win.junk"));
         menu.append(Some("Not Junk"), Some("win.not-junk"));
         if show_outbox {
             let outbox_section = gio::Menu::new();
@@ -279,8 +279,8 @@ impl MainWindow {
             menu.append_section(None, &outbox_section);
         }
         let destructive = gio::Menu::new();
-        destructive.append(Some("Delete Permanently"), Some("win.delete-permanent"));
-        destructive.append(Some("Empty Trash"), Some("win.empty-trash"));
+        destructive.append(Some("Delete permanently"), Some("win.delete-permanent"));
+        destructive.append(Some("Empty trash"), Some("win.empty-trash"));
         menu.append_section(None, &destructive);
         self.widgets.message_menu_button.set_menu_model(Some(&menu));
     }

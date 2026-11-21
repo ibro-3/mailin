@@ -756,15 +756,15 @@ impl MainWindow {
             .filter(|attachment| !attachment.is_inline)
             .collect();
 
-        // "Download all" button when multiple attachments
+        // "Download all…" button when multiple attachments
         if visible.len() > 1
             && let Ok(download_all_row) = ui::stack(Orientation::Horizontal, 8.0)
         {
             let build_download_all = || -> anyhow::Result<()> {
                 ui::margin_all(&download_all_row, 4.0)?;
                 let download_all = ui::button(
-                    "Download all",
-                    Some("Download all"),
+                    "Download all…",
+                    Some("Download all…"),
                     Some("Download all attachments"),
                 )?;
                 let this = Rc::clone(self);
@@ -1020,7 +1020,7 @@ impl MainWindow {
     }
 
     /// Queue an attachment whose bytes are not cached yet for a folder
-    /// chosen by the user (the "Download all" flow).
+    /// chosen by the user (the "Download all…" flow).
     pub(super) fn request_attachment_to(
         &self,
         message_id: MessageId,

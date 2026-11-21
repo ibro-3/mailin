@@ -79,11 +79,11 @@ pub fn present(
 ) -> adw::Dialog {
     let (title, subtitle, save_label) = match mode {
         AccountDialogMode::Add => (
-            "Add Account",
+            "Add account",
             "Connect an IMAP and SMTP mailbox",
-            "Add Account",
+            "Add account",
         ),
-        AccountDialogMode::Edit => ("Edit Account", "Update account settings", "Save Changes"),
+        AccountDialogMode::Edit => ("Edit account", "Update account settings", "Save changes"),
     };
 
     // Create form fields
@@ -411,7 +411,7 @@ pub fn present(
         .min_content_height(150)
         .child(&templates_list)
         .build();
-    let templates_add = gtk::Button::with_label("New Template");
+    let templates_add = gtk::Button::with_label("New template");
     templates_add.add_css_class("suggested-action");
     let templates_group = adw::PreferencesGroup::builder()
         .title("Message templates")
@@ -438,7 +438,7 @@ pub fn present(
         .min_content_height(150)
         .child(&contacts_list)
         .build();
-    let contacts_add = gtk::Button::with_label("New Contact");
+    let contacts_add = gtk::Button::with_label("New contact");
     contacts_add.add_css_class("suggested-action");
     let contacts_group = adw::PreferencesGroup::builder()
         .title("Contacts")
@@ -583,7 +583,7 @@ pub fn present(
         move |_| cancel.emit_clicked()
     });
     header.pack_start(&header_cancel);
-    let test = gtk::Button::with_label("Test Connection");
+    let test = gtk::Button::with_label("Test connection");
     let save = gtk::Button::with_label(save_label);
     save.add_css_class("suggested-action");
 
@@ -597,7 +597,7 @@ pub fn present(
     // Test and Cancel in the footer (GNOME HIG: separate, clearly labelled).
     let remove = match mode {
         AccountDialogMode::Edit => {
-            let btn = gtk::Button::with_label("Remove Account");
+            let btn = gtk::Button::with_label("Remove account");
             btn.add_css_class("destructive-action");
             Some(btn)
         }
@@ -982,7 +982,7 @@ pub fn present(
             active_provider.set(preset);
             if mode == AccountDialogMode::Add {
                 // Show what will actually be saved, including the conventional
-                // hosts guessed for an unknown domain, so "Add Account" is
+                // hosts guessed for an unknown domain, so "Add account" is
                 // never a blind action.
                 let email = email_row.text();
                 quick_row.set_visible(!email.trim().is_empty());
@@ -1358,7 +1358,7 @@ pub fn present(
                                 Ok(report) => report,
                                 Err(failed) => {
                                     test.set_sensitive(true);
-                                    test.set_label("Test Connection");
+                                    test.set_label("Test connection");
                                     set_status_message(
                                         &error_label,
                                         &format!(
@@ -1372,7 +1372,7 @@ pub fn present(
                                 }
                             };
                             test.set_sensitive(true);
-                            test.set_label("Test Connection");
+                            test.set_label("Test connection");
                             for stage in report.stages() {
                                 let label = match stage.stage {
                                     mailin_core::ConnectionStage::Imap => &imap_stage_label,
@@ -1430,7 +1430,7 @@ pub fn present(
                                 copy_error.set_visible(false);
                                 stage_box.set_visible(false);
                                 test.set_sensitive(true);
-                                test.set_label("Test Connection");
+                                test.set_label("Test connection");
                                 set_status_message(
                                     &error_label,
                                     &format!("Could not read the stored password: {error}"),
@@ -1441,7 +1441,7 @@ pub fn present(
                                 copy_error.set_visible(false);
                                 stage_box.set_visible(false);
                                 test.set_sensitive(true);
-                                test.set_label("Test Connection");
+                                test.set_label("Test connection");
                                 set_status_message(
                                     &error_label,
                                     &format!(
@@ -2287,7 +2287,7 @@ fn new_template_dialog(
     refresh: RefreshFn,
 ) {
     let dialog = adw::AlertDialog::builder()
-        .heading("New Template")
+        .heading("New template")
         .body("Enter template details:")
         .build();
     dialog.add_response("cancel", "Cancel");
@@ -2532,7 +2532,7 @@ fn new_contact_dialog(
     refresh: RefreshFn,
 ) {
     let dialog = adw::AlertDialog::builder()
-        .heading("New Contact")
+        .heading("New contact")
         .body("Enter contact details:")
         .build();
     dialog.add_response("cancel", "Cancel");

@@ -174,7 +174,7 @@ impl MainWindow {
         else {
             return;
         };
-        let Some(title) = self.require(ui::text("New Folder"), "build dialog text") else {
+        let Some(title) = self.require(ui::text("New folder"), "build dialog text") else {
             return;
         };
         let _ = dialog.SetTitle(&title);
@@ -250,7 +250,7 @@ impl MainWindow {
         else {
             return;
         };
-        let Some(title) = self.require(ui::text("Rename Folder"), "build dialog text") else {
+        let Some(title) = self.require(ui::text("Rename folder"), "build dialog text") else {
             return;
         };
         let _ = dialog.SetTitle(&title);
@@ -326,7 +326,7 @@ impl MainWindow {
         else {
             return;
         };
-        let Some(title) = self.require(ui::text("Delete Folder"), "build dialog text") else {
+        let Some(title) = self.require(ui::text("Delete folder"), "build dialog text") else {
             return;
         };
         let _ = dialog.SetTitle(&title);
@@ -377,7 +377,7 @@ impl MainWindow {
         self.confirm_destructive(
             "Empty Trash?",
             "Every message in Trash will be permanently deleted. This action cannot be undone.",
-            "Empty Trash",
+            "Empty trash",
             move || {
                 this.app.engine.empty_trash(account_id);
                 this.refresh_folders();
@@ -418,7 +418,7 @@ impl MainWindow {
         else {
             return;
         };
-        let Some(title) = self.require(ui::text("Folder Properties"), "build dialog text") else {
+        let Some(title) = self.require(ui::text("Folder properties"), "build dialog text") else {
             return;
         };
         let _ = dialog.SetTitle(&title);

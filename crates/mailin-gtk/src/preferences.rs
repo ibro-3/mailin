@@ -629,7 +629,7 @@ pub fn show_preferences(
     if let Some(window) = accounts_window {
         populate_accounts_group(account_group.clone(), Rc::clone(app), window.clone());
         let add_group = adw::PreferencesGroup::new();
-        let add = gtk::Button::with_label("Add Account…");
+        let add = gtk::Button::with_label("Add account…");
         add.add_css_class("suggested-action");
         add.add_css_class("pill");
         add.set_halign(gtk::Align::Center);
@@ -723,7 +723,7 @@ pub fn show_preferences(
                             count => format!("{count} keys"),
                         })
                         .build();
-                    let manage = gtk::Button::with_label("Manage Keys");
+                    let manage = gtk::Button::with_label("Manage keys");
                     manage.add_css_class("flat");
                     manage.set_valign(gtk::Align::Center);
                     {

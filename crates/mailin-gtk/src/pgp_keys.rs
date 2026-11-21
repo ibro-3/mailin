@@ -27,11 +27,11 @@ pub fn present(parent: &gtk::Window, app: Rc<AppState>, account_row: Account) {
     let header = adw::HeaderBar::new();
     header.set_title_widget(Some(&adw::WindowTitle::new("PGP Keys", &account_row.email)));
 
-    let import = gtk::Button::with_label("Import");
+    let import = gtk::Button::with_label("Import…");
     import.set_tooltip_text(Some("Import an armored public or secret key"));
     header.pack_end(&import);
 
-    let generate = gtk::Button::with_label("Generate");
+    let generate = gtk::Button::with_label("Generate…");
     generate.set_tooltip_text(Some("Generate a new key pair for this account"));
     header.pack_end(&generate);
 

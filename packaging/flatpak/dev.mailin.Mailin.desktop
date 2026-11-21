@@ -16,6 +16,6 @@ MimeType=x-scheme-handler/mailto;
 Actions=compose;
 
 [Desktop Action compose]
-Name=Compose New Message
+Name=New message
 Exec=mailin --compose
 Icon=mail-message-new-symbolic

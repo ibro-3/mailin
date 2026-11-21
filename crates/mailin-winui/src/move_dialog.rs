@@ -34,7 +34,7 @@ pub fn show(
         .collect();
 
     let dialog = ContentDialog::new().context("could not create the folder picker")?;
-    let title: windows_core::IInspectable = ui::text("Move to Folder")?.cast()?;
+    let title: windows_core::IInspectable = ui::text("Move to folder")?.cast()?;
     dialog
         .SetTitle(&title)
         .context("could not title the folder picker")?;
