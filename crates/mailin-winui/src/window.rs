@@ -2654,6 +2654,31 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
             }
         }
     })?);
+    // D5: pause the undo countdown while the Undo button has keyboard focus,
+    // so a keyboard user is not racing the 5-second window. Leaving the button
+    // restarts a fresh window.
+    this.events
+        .keep(this.widgets.undo_button.cast::<IUIElement>()?.GotFocus({
+            let this = Rc::downgrade(&this);
+            move |_, _| {
+                if let Some(this) = this.upgrade()
+                    && let Some(timer) = this.undo_timer.borrow().as_ref()
+                {
+                    let _ = timer.Stop();
+                }
+            }
+        })?);
+    this.events
+        .keep(this.widgets.undo_button.cast::<IUIElement>()?.LostFocus({
+            let this = Rc::downgrade(&this);
+            move |_, _| {
+                if let Some(this) = this.upgrade()
+                    && let Some(timer) = this.undo_timer.borrow().as_ref()
+                {
+                    let _ = timer.Start();
+                }
+            }
+        })?);
 
     // Refresh the sync chip on a slow cadence while a sync is in flight, so
     // elapsed time and the "taking longer than usual" hint actually appear
