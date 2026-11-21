@@ -166,6 +166,8 @@ pub fn present(
     // ---------------------------------------------------------------- editor
     // Create WebView2 for rich text editing
     let webview = WebView2::new().context("could not create the WebView2 control")?;
+    // The editor is a WebView, so it needs an explicit accessible name (5.8).
+    mailin_winui_sys::AutomationProperties::SetName(&webview, "Message body")?;
 
     // Set up the WebMessageReceived bridge for paste sanitization, image paste, and content capture
     // This MUST be done before loading HTML so handlers are ready when the page loads
@@ -1621,6 +1623,10 @@ fn setup_contact_autocomplete(
     let text_box = text_box.clone();
     let suggestions_panel = suggestions_panel.clone();
     let app = Arc::clone(app);
+    // The suggestion emails in display order, so Enter can insert the
+    // highlighted one without invoking the button (5.8).
+    let suggestion_emails: std::rc::Rc<std::cell::RefCell<Vec<String>>> =
+        std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
 
     // Hide the suggestion list shortly after the text box loses focus, so a
     // click on a suggestion still registers before the panel disappears. The
@@ -1645,8 +1651,11 @@ fn setup_contact_autocomplete(
     let text_box_for_event = text_box.clone();
     let text_box_for_handler = text_box.clone();
     let revokers_for_handler = revokers.clone();
+    let emails_for_handler = std::rc::Rc::clone(&suggestion_emails);
+    let suggestions_for_keys = suggestions_panel.clone();
     revokers.keep(text_box_for_event.TextChanged(move |_sender, _args| {
         let text_box = text_box_for_handler.clone();
+        let suggestion_emails = std::rc::Rc::clone(&emails_for_handler);
         // The rebuild returns `Result` for the many UI builders it calls; a
         // failure just means no suggestions are shown for this keystroke.
         let rebuild = || -> Result<()> {
@@ -1673,12 +1682,14 @@ fn setup_contact_autocomplete(
 
             // Search contacts
             if let Ok(contacts) = app.mailin.store().search_contacts(&account_id, query, 10) {
+                suggestion_emails.borrow_mut().clear();
                 if contacts.is_empty() {
                     let _ = ui::set_visible(&suggestions_panel, false);
                     return Ok(());
                 }
 
                 for contact in contacts {
+                    suggestion_emails.borrow_mut().push(contact.email.clone());
                     let labels = ui::stack_xs(Orientation::Vertical)?;
                     let email_label = ui::text(&contact.email)?;
                     ui::append(&labels, &email_label)?;
@@ -1742,6 +1753,99 @@ fn setup_contact_autocomplete(
         let hide_timer = hide_timer.clone();
         move |_sender, _args| {
             let _ = hide_timer.Start();
+        }
+    })?);
+
+    // Keyboard navigation of the suggestion list (5.8): Down/Up move the
+    // highlight, Enter inserts the highlighted contact, Escape hides the list.
+    // The highlight is tracked by index into the panel's button children.
+    let highlighted = std::rc::Rc::new(std::cell::Cell::new(-1i32));
+    let text_box_for_keys = text_box.clone();
+    let highlighted_for_keys = std::rc::Rc::clone(&highlighted);
+    let emails_for_keys = std::rc::Rc::clone(&suggestion_emails);
+    revokers.keep(text_box.cast::<IUIElement>()?.KeyDown(move |_, args| {
+        let Some(args) = args.as_ref() else {
+            return;
+        };
+        let Ok(key) = args.Key() else {
+            return;
+        };
+        let visible = suggestions_for_keys
+            .cast::<IUIElement>()
+            .and_then(|element| element.Visibility())
+            .map(|visibility| visibility == mailin_winui_sys::Visibility::Visible)
+            .unwrap_or(false);
+        if !visible {
+            return;
+        }
+        let children = match suggestions_for_keys
+            .cast::<IPanel>()
+            .and_then(|panel| panel.Children())
+        {
+            Ok(children) => children,
+            Err(_) => return,
+        };
+        let count = children.Size().unwrap_or(0) as i32;
+        if count == 0 {
+            return;
+        }
+        let repaint = |index: i32| {
+            for i in 0..count {
+                if let Ok(child) = children.GetAt(i as u32)
+                    && let Ok(button) = child.cast::<Button>()
+                    && let Ok(control) = button.cast::<IControl>()
+                {
+                    let brush = if i == index {
+                        mailin_winui_sys::SolidColorBrush::CreateInstanceWithColor(
+                            mailin_winui_sys::color_from_argb(40, 0, 120, 212),
+                        )
+                    } else {
+                        mailin_winui_sys::SolidColorBrush::CreateInstanceWithColor(
+                            mailin_winui_sys::color_from_argb(0, 0, 0, 0),
+                        )
+                    };
+                    if let Ok(brush) = brush {
+                        let _ = control.SetBackground(&brush);
+                    }
+                }
+            }
+        };
+        match key {
+            mailin_winui_sys::VirtualKey::Down => {
+                let next = (highlighted_for_keys.get() + 1).min(count - 1);
+                highlighted_for_keys.set(next);
+                repaint(next);
+                let _ = args.SetHandled(true);
+            }
+            mailin_winui_sys::VirtualKey::Up => {
+                let next = (highlighted_for_keys.get() - 1).max(0);
+                highlighted_for_keys.set(next);
+                repaint(next);
+                let _ = args.SetHandled(true);
+            }
+            mailin_winui_sys::VirtualKey::Enter => {
+                let index = highlighted_for_keys.get();
+                if index >= 0
+                    && let Some(email) = emails_for_keys.borrow().get(index as usize).cloned()
+                {
+                    let current = ui::text_value(&text_box_for_keys);
+                    let new_text =
+                        mailin_core::compose::complete_active_recipient(&current, &email);
+                    let _ = text_box_for_keys.SetText(&new_text);
+                    let _ = ui::set_visible(&suggestions_for_keys, false);
+                    highlighted_for_keys.set(-1);
+                }
+                let _ = args.SetHandled(true);
+            }
+            mailin_winui_sys::VirtualKey::Escape => {
+                let _ = ui::set_visible(&suggestions_for_keys, false);
+                highlighted_for_keys.set(-1);
+                let _ = args.SetHandled(true);
+            }
+            _ => {
+                // Any other key resets the highlight; TextChanged rebuilds.
+                highlighted_for_keys.set(-1);
+            }
         }
     })?);
 
