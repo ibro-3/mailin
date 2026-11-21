@@ -3,6 +3,7 @@
 use std::rc::Rc;
 
 use adw::prelude::*;
+use gtk::gio;
 use libadwaita as adw;
 
 use mailin_core::{Account, AccountId};
@@ -283,7 +284,7 @@ fn import_dialog(
 ) {
     let dialog = adw::AlertDialog::builder()
         .heading("Import PGP key")
-        .body("Paste an armored public or secret key block.")
+        .body("Paste an armored public or secret key block, or load it from a file.")
         .build();
     dialog.add_response("cancel", "Cancel");
     dialog.add_response("import", "Import");
@@ -300,7 +301,65 @@ fn import_dialog(
         .child(&view)
         .min_content_height(180)
         .build();
-    dialog.set_extra_child(Some(&scroller));
+    // Load an armored key file into the text view (D5): paste-only import was
+    // a dead end for users with a .asc/.key file.
+    let from_file = gtk::Button::with_label("Import from file…");
+    from_file.add_css_class("flat");
+    from_file.set_halign(gtk::Align::Start);
+    let extra = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    extra.append(&from_file);
+    extra.append(&scroller);
+    dialog.set_extra_child(Some(&extra));
+
+    {
+        let view_for_file = view.clone();
+        let parent_for_file = parent.clone();
+        let banner_for_file = banner.clone();
+        from_file.connect_clicked(move |_| {
+            let file_dialog = gtk::FileDialog::builder()
+                .title("Open PGP key file")
+                .build();
+            let view_inner = view_for_file.clone();
+            let banner_inner = banner_for_file.clone();
+            file_dialog.open(
+                Some(&parent_for_file),
+                None::<&gio::Cancellable>,
+                move |result| {
+                    let Ok(file) = result else {
+                        return;
+                    };
+                    let view_load = view_inner.clone();
+                    let banner_load = banner_inner.clone();
+                    crate::background::spawn_result(
+                        move || {
+                            file.load_contents(None::<&gio::Cancellable>)
+                                .map(|(bytes, _)| String::from_utf8_lossy(&bytes).into_owned())
+                                .map_err(|error| error.to_string())
+                        },
+                        move |result| match result {
+                            Ok(Ok(contents)) => {
+                                view_load.buffer().set_text(&contents);
+                            }
+                            Ok(Err(error)) => {
+                                banner_load.set_button_label(None::<&str>);
+                                banner_load
+                                    .set_title(&format!("Could not read the key file: {error}"));
+                                banner_load.set_revealed(true);
+                            }
+                            Err(failed) => {
+                                banner_load.set_button_label(None::<&str>);
+                                banner_load.set_title(&format!(
+                                    "Could not read the key file: {}",
+                                    failed.message
+                                ));
+                                banner_load.set_revealed(true);
+                            }
+                        },
+                    );
+                },
+            );
+        });
+    }
 
     let view_clone = view.clone();
     let app = Rc::clone(app);
