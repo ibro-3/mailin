@@ -812,7 +812,7 @@ pub fn present(
     let last_suggestion: Arc<Mutex<Option<Suggestion>>> = Arc::new(Mutex::new(None));
     let programmatic = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let rows = FormRows {
-        name,
+        name: name.clone(),
         email,
         password,
         auth_method,
@@ -904,6 +904,7 @@ pub fn present(
         let advanced_panel = advanced_panel.clone();
         let advanced_toggle = advanced_toggle.clone();
         let advanced_open = Arc::clone(&advanced_open);
+        let name_for_focus = name.clone();
         move |open| {
             advanced_open.store(open, std::sync::atomic::Ordering::Relaxed);
             let _ = ui::set_visible(&advanced_panel, open);
@@ -913,6 +914,13 @@ pub fn present(
                 "Advanced setup"
             };
             let _ = ui::set_button_label(&advanced_toggle, label);
+            // Focus the first revealed control so keyboard users land in the
+            // newly disclosed section (7.7).
+            if open {
+                if let Ok(element) = name_for_focus.cast::<mailin_winui_sys::IUIElement>() {
+                    let _ = element.Focus(mailin_winui_sys::FocusState::Programmatic);
+                }
+            }
         }
     });
     revokers.keep(ui::on_click(&advanced_toggle, {
