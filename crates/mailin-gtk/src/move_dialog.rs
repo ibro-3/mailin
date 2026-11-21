@@ -12,7 +12,7 @@ use libadwaita as adw;
 use adw::prelude::*;
 use gtk::pango;
 use gtk::prelude::*;
-use mailin_core::{Folder, FolderId};
+use mailin_core::{Account, Folder, FolderId};
 
 use crate::window::{folder_title, role_icon};
 
@@ -22,6 +22,29 @@ pub fn show(
     parent: &adw::ApplicationWindow,
     folders: &[Folder],
     exclude: Option<FolderId>,
+    on_pick: impl Fn(FolderId) + 'static,
+) {
+    show_inner(parent, folders, exclude, None, on_pick);
+}
+
+/// Picker for selections that span accounts (the unified inbox). Folders are
+/// listed under their account's address so the destination is unambiguous.
+/// `exclude` does not apply: a mixed selection has no single source folder,
+/// and moving a message into its own folder is a no-op in the engine.
+pub fn show_grouped(
+    parent: &adw::ApplicationWindow,
+    accounts: &[Account],
+    folders: &[Folder],
+    on_pick: impl Fn(FolderId) + 'static,
+) {
+    show_inner(parent, folders, None, Some(accounts), on_pick);
+}
+
+fn show_inner(
+    parent: &adw::ApplicationWindow,
+    folders: &[Folder],
+    exclude: Option<FolderId>,
+    accounts: Option<&[Account]>,
     on_pick: impl Fn(FolderId) + 'static,
 ) {
     let title = adw::WindowTitle::new("Move to Folder", "");
@@ -57,14 +80,40 @@ pub fn show(
         .activate_on_single_click(false)
         .build();
     list.add_css_class("navigation-sidebar");
-    for folder in &candidates {
-        list.append(&folder_row(folder));
+    match accounts {
+        Some(accounts) => {
+            // Group destinations by account, in account order. Headers are
+            // non-selectable rows, so `row.index()` no longer maps into
+            // `candidates`; each folder row carries its id instead.
+            for account in accounts {
+                let owned: Vec<&Folder> = candidates
+                    .iter()
+                    .filter(|folder| folder.account_id == account.id)
+                    .collect();
+                if owned.is_empty() {
+                    continue;
+                }
+                list.append(&account_header(&account.email));
+                for folder in owned {
+                    list.append(&folder_row_with_id(folder));
+                }
+            }
+        }
+        None => {
+            for folder in &candidates {
+                list.append(&folder_row(folder));
+            }
+        }
     }
 
     let empty = adw::StatusPage::builder()
         .icon_name("folder-symbolic")
         .title("No folders")
-        .description("This account has no other folders to move messages into.")
+        .description(if accounts.is_some() {
+            "No account has folders to move messages into."
+        } else {
+            "This account has no other folders to move messages into."
+        })
         .build();
     let stack = gtk::Stack::new();
     stack.add_named(&list, Some("list"));
@@ -98,13 +147,20 @@ pub fn show(
 
     list.connect_row_selected({
         let candidates = candidates.clone();
+        let grouped = accounts.is_some();
         let chosen = Rc::clone(&chosen);
         let move_button = move_button.clone();
         move |list_box, row| {
-            let folder_id = row
-                .as_ref()
-                .and_then(|row| candidates.get(usize::try_from(row.index()).ok()?))
-                .map(|folder| folder.id);
+            let folder_id = row.as_ref().and_then(|row| {
+                if grouped {
+                    // Headers carry no id; folder rows carry theirs.
+                    row.widget_name().parse::<i64>().ok().map(FolderId)
+                } else {
+                    candidates
+                        .get(usize::try_from(row.index()).ok()?)
+                        .map(|folder| folder.id)
+                }
+            });
             *chosen.borrow_mut() = folder_id;
             move_button.set_sensitive(folder_id.is_some() && list_box.selected_row().is_some());
         }
@@ -115,14 +171,43 @@ pub fn show(
     search.connect_search_changed({
         let list = list.clone();
         let candidates = candidates.clone();
+        let grouped = accounts.is_some();
         move |entry| {
             let needle = entry.text().to_lowercase();
-            for (index, folder) in candidates.iter().enumerate() {
-                let matches = needle.is_empty()
-                    || folder_title(folder).to_lowercase().contains(&needle)
-                    || folder.name.to_lowercase().contains(&needle);
-                if let Some(row) = list.row_at_index(index as i32) {
+            if grouped {
+                // Match folder rows by name; keep an account header visible
+                // while any of its folders matches, hide it otherwise.
+                let mut header: Option<gtk::ListBoxRow> = None;
+                let mut header_has_match = false;
+                let mut index = 0;
+                while let Some(row) = list.row_at_index(index) {
+                    index += 1;
+                    if row.widget_name().is_empty() {
+                        if let Some(previous) = header.take() {
+                            previous.set_visible(header_has_match);
+                        }
+                        header = Some(row);
+                        header_has_match = false;
+                        continue;
+                    }
+                    let matches = needle.is_empty()
+                        || row
+                            .tooltip_text()
+                            .is_some_and(|name| name.to_lowercase().contains(&needle));
                     row.set_visible(matches);
+                    header_has_match |= matches;
+                }
+                if let Some(previous) = header {
+                    previous.set_visible(header_has_match);
+                }
+            } else {
+                for (index, folder) in candidates.iter().enumerate() {
+                    let matches = needle.is_empty()
+                        || folder_title(folder).to_lowercase().contains(&needle)
+                        || folder.name.to_lowercase().contains(&needle);
+                    if let Some(row) = list.row_at_index(index as i32) {
+                        row.set_visible(matches);
+                    }
                 }
             }
             // A hidden selected row would leave a stale destination behind;
@@ -175,6 +260,16 @@ pub fn show(
 }
 
 fn folder_row(folder: &Folder) -> gtk::ListBoxRow {
+    let row = folder_row_with_id(folder);
+    // Single-account mode maps the row index straight into the candidate
+    // vector, so the id is not needed on the row itself.
+    row.set_widget_name("");
+    row
+}
+
+/// Folder row carrying its id in the widget name (grouped mode). The tooltip
+/// holds the full folder path and doubles as the search key.
+fn folder_row_with_id(folder: &Folder) -> gtk::ListBoxRow {
     let icon = gtk::Image::from_icon_name(role_icon(folder.role));
     let label = gtk::Label::builder()
         .label(folder_title(folder))
@@ -191,6 +286,27 @@ fn folder_row(folder: &Folder) -> gtk::ListBoxRow {
     content.append(&label);
 
     let row = gtk::ListBoxRow::builder().child(&content).build();
+    row.set_widget_name(&folder.id.0.to_string());
     row.set_tooltip_text(Some(&folder.name));
+    row
+}
+
+/// Non-selectable account heading for the grouped picker. An empty widget
+/// name marks it as a header (folder rows carry their id there).
+fn account_header(email: &str) -> gtk::ListBoxRow {
+    let label = gtk::Label::builder()
+        .label(email)
+        .xalign(0.0)
+        .ellipsize(pango::EllipsizeMode::End)
+        .css_classes(["heading"])
+        .build();
+    label.set_margin_top(12);
+    label.set_margin_bottom(6);
+    label.set_margin_start(10);
+    label.set_margin_end(10);
+    let row = gtk::ListBoxRow::builder().child(&label).build();
+    row.set_selectable(false);
+    row.set_activatable(false);
+    row.set_widget_name("");
     row
 }
