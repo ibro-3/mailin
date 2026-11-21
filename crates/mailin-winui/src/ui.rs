@@ -324,6 +324,17 @@ pub fn settings_card(
     Ok(expander)
 }
 
+/// Mark an element as a UIA landmark so screen-reader users can jump between
+/// the app's regions (12.1). `landmark` is an AutomationLandmarkType value.
+pub fn set_landmark(
+    element: &impl Interface,
+    landmark: mailin_winui_sys::AutomationLandmarkType,
+) -> Result<()> {
+    let dependency: mailin_winui_sys::DependencyObject = element.cast()?;
+    mailin_winui_sys::AutomationProperties::SetLandmarkType(&dependency, landmark)?;
+    Ok(())
+}
+
 /// An icon button with a label beside it. Used for the toolbar, where text
 /// keeps the action discoverable while the glyph speeds up recognition.
 pub fn icon_button(

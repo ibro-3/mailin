@@ -1752,6 +1752,7 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
 
     let search = ui::text_box("Search mail", Some("Search mail"))?;
     ui::min_width(&search, 220.0)?;
+    ui::set_landmark(&search, mailin_winui_sys::AutomationLandmarkType::Search)?;
     let search_button = ui::icon_only_button(design_tokens::glyph::SEARCH, "Search")?;
     // The app menu is the mouse-reachable path to Settings, Shortcuts and
     // About; without it those surfaces are keyboard-only.
@@ -1848,6 +1849,11 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
     // ----------------------------------------------------------- folders
     let sidebar = ui::stack(Orientation::Vertical, 8.0)?;
     ui::margin(&sidebar, 8.0, 8.0, 8.0, 8.0)?;
+    // Folder navigation is a Navigation landmark (12.1).
+    ui::set_landmark(
+        &sidebar,
+        mailin_winui_sys::AutomationLandmarkType::Navigation,
+    )?;
     ui::append(&sidebar, &sidebar_account_combo)?;
     let folder_heading = ui::subheading("Folders")?;
     ui::append(&sidebar, &folder_heading)?;
@@ -1872,6 +1878,8 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
 
     // ------------------------------------------------------ message list
     let list_pane = Grid::new().context("could not create the message pane")?;
+    // The message list is the main content region (12.1).
+    ui::set_landmark(&list_pane, mailin_winui_sys::AutomationLandmarkType::Main)?;
     ui::auto_row(&list_pane)?;
     ui::auto_row(&list_pane)?; // bulk bar; collapses while nothing is ticked
     ui::star_row(&list_pane)?;
