@@ -79,6 +79,21 @@ impl FolderRole {
         }
     }
 
+    /// User-facing name for the role, shared by both front-ends so folder
+    /// properties never show developer-facing debug output.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Inbox => "Inbox",
+            Self::Sent => "Sent",
+            Self::Drafts => "Drafts",
+            Self::Trash => "Trash",
+            Self::Junk => "Junk",
+            Self::Archive => "Archive",
+            Self::Snoozed => "Snoozed",
+            Self::Other => "Folder",
+        }
+    }
+
     /// Map the IMAP `SPECIAL-USE` attributes (RFC 6154) plus the common
     /// non-standard names to a role.
     pub fn from_imap(name: &str, attributes: &[String]) -> Self {

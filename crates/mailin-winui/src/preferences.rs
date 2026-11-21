@@ -295,7 +295,6 @@ pub fn show_preferences(
                 };
                 guard.ui.thread_mode = match ui::selected_index(&general.thread_mode) {
                     1 => mailin_core::config::ThreadMode::Flat,
-                    2 => mailin_core::config::ThreadMode::Nested,
                     _ => mailin_core::config::ThreadMode::Off,
                 };
                 guard.ui.html_enabled = is_on(&general.html);
@@ -510,13 +509,14 @@ fn create_general_section(config: &Config) -> Result<(StackPanel, GeneralRows)> 
     )?;
     ui::append(&panel, &ui::field("Message list density", &density)?)?;
 
-    let thread_mode_index = match config.ui.thread_mode {
-        mailin_core::config::ThreadMode::Off => 0,
+    let thread_mode_index = match config.ui.thread_mode.normalized() {
         mailin_core::config::ThreadMode::Flat => 1,
-        mailin_core::config::ThreadMode::Nested => 2,
+        _ => 0,
     };
+    // "Nested" was removed: it rendered identically to Flat. Stored `nested`
+    // values normalize to Flat when the configuration is loaded.
     let thread_mode = ui::combo(
-        &["Off (flat list)", "Flat (grouped)", "Nested"],
+        &["Off (flat list)", "Flat (grouped)"],
         thread_mode_index,
         Some("Conversation view"),
     )?;
