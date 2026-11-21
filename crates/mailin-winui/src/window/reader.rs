@@ -372,7 +372,7 @@ impl MainWindow {
                     }
                 }
                 this.state().remote_allowed = Some(message_id);
-                let _ = ui::set_visible(&this.widgets.remote_panel, false);
+                let _ = ui::set_info_bar_open(&this.widgets.remote_panel, false);
                 this.render_body(message_id);
             },
         );
@@ -472,7 +472,7 @@ impl MainWindow {
         self.hide_find_bar();
         let _ = ui::set_visible(&self.widgets.body_plain, false);
         let _ = ui::set_visible(&self.widgets.body_html, false);
-        let _ = ui::set_visible(&self.widgets.remote_panel, false);
+        let _ = ui::set_info_bar_open(&self.widgets.remote_panel, false);
         // M4-D: the inline-image notice is recomputed for every message.
         let _ = ui::set_visible(&self.widgets.body_notice, false);
 
@@ -617,7 +617,7 @@ impl MainWindow {
                             let _ = ui::set_visible(&self.widgets.remote_trust, false);
                         }
                     }
-                    let _ = ui::set_visible(&self.widgets.remote_panel, true);
+                    let _ = ui::set_info_bar_open(&self.widgets.remote_panel, true);
                 }
             }
         }

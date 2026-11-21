@@ -178,7 +178,7 @@ impl MainWindow {
             .join("\n\n");
         let all_retryable = errors.iter().all(|(_, _, _, retryable)| *retryable);
         *self.error_details.borrow_mut() = details;
-        self.show_banner(&title);
+        self.show_banner_severity(&title, mailin_winui_sys::InfoBarSeverity::Error);
         let _ = ui::set_visible(&self.widgets.banner_details, true);
         let _ = ui::set_visible(&self.widgets.banner_retry, all_retryable);
         tracing::warn!(count = errors.len(), "errors surfaced in the UI");

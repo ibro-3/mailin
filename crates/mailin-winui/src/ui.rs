@@ -313,9 +313,11 @@ fn tint_text(element: &windows_core::IInspectable, brush: &SolidColorBrush) {
     }
 }
 
-/// An icon-only button for compact chrome. `accessible_name` is required.
+/// An icon-only button for compact chrome. `accessible_name` is required and
+/// doubles as the hover tooltip (icon-only buttons must be discoverable).
 pub fn icon_only_button(glyph: &str, accessible_name: &str) -> Result<Button> {
     let button = content_button(&icon(glyph)?, Some(accessible_name), None)?;
+    set_tooltip(&button, accessible_name)?;
     horizontal_alignment_center(&button)?;
     Ok(button)
 }
@@ -338,8 +340,40 @@ pub fn content_button(
     }
     if let Some(desc) = accessible_description {
         AutomationProperties::SetHelpText(&button, desc)?;
+        // HelpText is not a tooltip: mouse users need a real ToolTip to
+        // discover the action and its shortcut (4.2).
+        set_tooltip(&button, desc)?;
     }
     Ok(button)
+}
+
+/// Attach a hover tooltip to an element. WinUI renders the content in the
+/// themed tooltip popup; a TextBlock keeps it simple and theme-aware.
+pub fn set_tooltip(element: &impl Interface, tooltip_text: &str) -> Result<()> {
+    let element: mailin_winui_sys::DependencyObject = element.cast()?;
+    let tooltip = mailin_winui_sys::ToolTip::new().context("could not create a tooltip")?;
+    let content: windows_core::IInspectable = text(tooltip_text)?.cast()?;
+    tooltip
+        .cast::<mailin_winui_sys::IContentControl>()?
+        .SetContent(&content)?;
+    let value: windows_core::IInspectable = tooltip.cast()?;
+    mailin_winui_sys::ToolTipService::SetToolTip(&element, &value)?;
+    Ok(())
+}
+
+/// Set both the screen-reader help text and the mouse tooltip to `text`.
+/// Icon-only buttons need both: HelpText for assistive tech, ToolTip for
+/// pointer discovery of the action and its shortcut.
+pub fn set_help_and_tooltip(element: &impl Interface, text: &str) -> Result<()> {
+    let dependency: mailin_winui_sys::DependencyObject = element.cast()?;
+    AutomationProperties::SetHelpText(&dependency, text)?;
+    set_tooltip(element, text)?;
+    Ok(())
+}
+
+/// Open or close an InfoBar. InfoBars use `IsOpen` rather than `Visibility`.
+pub fn set_info_bar_open(bar: &mailin_winui_sys::InfoBar, open: bool) -> Result<()> {
+    Ok(bar.SetIsOpen(open)?)
 }
 
 /// Replace a text button's label, keeping its wrapping text block.
@@ -363,6 +397,7 @@ pub fn set_icon_button(
     set_content(button, &icon(glyph)?)?;
     AutomationProperties::SetName(button, accessible_name)?;
     AutomationProperties::SetHelpText(button, help_text)?;
+    set_tooltip(button, help_text)?;
     Ok(())
 }
 

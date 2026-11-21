@@ -120,8 +120,8 @@ struct Widgets {
     /// Root element whose requested theme follows the saved preference.
     theme_root: mailin_winui_sys::FrameworkElement,
     title: TextBlock,
-    banner_row: Grid,
-    banner: TextBlock,
+    /// Status/error feedback as a Fluent InfoBar (severity icon + close).
+    banner: mailin_winui_sys::InfoBar,
     banner_details: Button,
     banner_retry: Button,
     account_combo: ComboBox,
@@ -176,10 +176,9 @@ struct Widgets {
     reader_to: TextBlock,
     reader_cc: TextBlock,
     reader_date: TextBlock,
-    remote_panel: StackPanel,
+    remote_panel: mailin_winui_sys::InfoBar,
     remote_once: Button,
     remote_trust: Button,
-    remote_dismiss: Button,
     pgp_panel: StackPanel,
     pgp_status: TextBlock,
     pgp_action: Button,
@@ -209,6 +208,8 @@ struct Widgets {
     outbox_edit_button: Button,
     /// Sync status indicator (colored dot + text)
     sync_status: TextBlock,
+    /// Indeterminate progress ring shown while any account syncs.
+    sync_ring: mailin_winui_sys::ProgressRing,
     /// Undo banner for move operations (shown for 5 seconds after a move)
     undo_banner: Grid,
     undo_button: Button,
@@ -315,8 +316,14 @@ impl MainWindow {
     }
 
     fn show_banner(&self, text: &str) {
-        let _ = self.widgets.banner.SetText(text);
-        let _ = ui::set_visible(&self.widgets.banner_row, !text.is_empty());
+        self.show_banner_severity(text, mailin_winui_sys::InfoBarSeverity::Informational);
+    }
+
+    /// Show the status InfoBar with a severity. An empty text closes it.
+    fn show_banner_severity(&self, text: &str, severity: mailin_winui_sys::InfoBarSeverity) {
+        let _ = self.widgets.banner.SetMessage(text);
+        let _ = self.widgets.banner.SetSeverity(severity);
+        let _ = self.widgets.banner.SetIsOpen(!text.is_empty());
         // A status/information banner has no error actions.
         let _ = ui::set_visible(&self.widgets.banner_details, false);
         let _ = ui::set_visible(&self.widgets.banner_retry, false);
@@ -480,7 +487,10 @@ impl MainWindow {
     /// configuration failures cannot be fixed by retrying.
     fn show_error_with_details(&self, friendly: &str, details: &str, retryable: bool) {
         *self.error_details.borrow_mut() = details.to_owned();
-        self.show_banner(&format!("Problem: {friendly}"));
+        self.show_banner_severity(
+            &format!("Problem: {friendly}"),
+            mailin_winui_sys::InfoBarSeverity::Error,
+        );
         let _ = ui::set_visible(&self.widgets.banner_details, true);
         let _ = ui::set_visible(&self.widgets.banner_retry, retryable);
         tracing::warn!(%details, "an error surfaced in the UI");
@@ -1275,7 +1285,7 @@ fn connect(this: &Rc<MainWindow>) -> Result<()> {
                 return;
             };
             this.state().remote_allowed = Some(message_id);
-            let _ = ui::set_visible(&this.widgets.remote_panel, false);
+            let _ = ui::set_info_bar_open(&this.widgets.remote_panel, false);
             this.render_body(message_id);
         }
     })?);
@@ -1283,11 +1293,12 @@ fn connect(this: &Rc<MainWindow>) -> Result<()> {
         let this = Rc::clone(this);
         move || this.trust_current_sender()
     })?);
+    // The InfoBar's built-in close button dismisses the prompt (IsClosable).
     this.events
-        .keep(ui::on_click(&this.widgets.remote_dismiss, {
+        .keep(this.widgets.remote_panel.CloseButtonClick({
             let this = Rc::clone(this);
-            move || {
-                let _ = ui::set_visible(&this.widgets.remote_panel, false);
+            move |_, _| {
+                let _ = ui::set_info_bar_open(&this.widgets.remote_panel, false);
             }
         })?);
     this.events.keep(ui::on_click(&this.widgets.reply_button, {
@@ -1663,6 +1674,18 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
         &sync_status,
         mailin_winui_sys::AutomationLiveSetting::Polite,
     )?;
+    // Indeterminate progress while any account syncs — a visual cue the old
+    // text-only chip lacked (P1-W4 / 11.2).
+    let sync_ring =
+        mailin_winui_sys::ProgressRing::new().context("could not create the sync ring")?;
+    sync_ring.SetIsActive(false)?;
+    sync_ring.SetIsIndeterminate(true)?;
+    let ring_element: mailin_winui_sys::FrameworkElement = sync_ring.cast()?;
+    ring_element.SetWidth(16.0)?;
+    ring_element.SetHeight(16.0)?;
+    ui::margin_left(&sync_ring, 6.0)?;
+    ui::vertical_alignment_center(&sync_ring)?;
+    ui::set_visible(&sync_ring, false)?;
     // The leading commands share the star column; the search controls keep
     // their own Auto columns so they cannot be pushed off the toolbar.
     let toolbar_commands = ui::stack_sm(Orientation::Horizontal)?;
@@ -1675,6 +1698,7 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
     ui::append(&toolbar_commands, &compose)?;
     ui::append(&toolbar_commands, &sync)?;
     ui::append(&toolbar_commands, &sync_status)?;
+    ui::append(&toolbar_commands, &sync_ring)?;
     ui::set_column(&toolbar_commands, 0)?;
     ui::append(&toolbar, &toolbar_commands)?;
 
@@ -1693,32 +1717,31 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
     ui::set_row(&toolbar, 0)?;
     ui::append(&root, &toolbar)?;
 
-    let banner_row = ui::grid_row(&[
-        (GridUnitType::Star, 1.0),
-        (GridUnitType::Auto, 0.0),
-        (GridUnitType::Auto, 0.0),
-    ])?;
-    ui::margin_horizontal(&banner_row, 12.0)?;
-    ui::margin_vertical(&banner_row, 2.0)?;
-    let banner = ui::text("")?;
-    // Live region so screen readers announce status changes (Archiving…, errors, etc.)
+    // Status/error feedback is a Fluent InfoBar: severity icon, message and a
+    // close button. Details/Retry ride in the content area so the existing
+    // handlers keep working; the InfoBar supplies the icon and dismissal the
+    // old TextBlock banner lacked (P1-W4).
+    let banner = mailin_winui_sys::InfoBar::new().context("could not create the status InfoBar")?;
+    banner.SetIsClosable(true)?;
+    banner.SetIsOpen(false)?;
     AutomationProperties::SetLiveSetting(&banner, mailin_winui_sys::AutomationLiveSetting::Polite)?;
-    ui::append(&banner_row, &banner)?;
+    let banner_actions = ui::stack_sm(Orientation::Horizontal)?;
     let banner_details = ui::button(
         "Details",
         Some("Error details"),
         Some("Show the full error text"),
     )?;
     ui::set_visible(&banner_details, false)?;
-    ui::set_column(&banner_details, 1)?;
-    ui::append(&banner_row, &banner_details)?;
+    ui::append(&banner_actions, &banner_details)?;
     let banner_retry = ui::button("Retry", Some("Retry sync"), Some("Try synchronizing again"))?;
     ui::set_visible(&banner_retry, false)?;
-    ui::set_column(&banner_retry, 2)?;
-    ui::append(&banner_row, &banner_retry)?;
-    ui::set_visible(&banner_row, false)?;
-    ui::set_row(&banner_row, 1)?;
-    ui::append(&root, &banner_row)?;
+    ui::append(&banner_actions, &banner_retry)?;
+    let banner_content: windows_core::IInspectable = banner_actions.cast()?;
+    banner.SetContent(&banner_content)?;
+    ui::margin_horizontal(&banner, 12.0)?;
+    ui::margin_vertical(&banner, 2.0)?;
+    ui::set_row(&banner, 1)?;
+    ui::append(&root, &banner)?;
 
     // Undo banner for move operations (initially hidden)
     let undo_banner = ui::grid_row(&[(GridUnitType::Star, 1.0), (GridUnitType::Auto, 0.0)])?;
@@ -1726,6 +1749,12 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
     ui::margin_vertical(&undo_banner, 8.0)?;
     ui::set_visible(&undo_banner, false)?;
     let undo_text = ui::text("Message moved")?;
+    // Announce the undo opportunity: a destructive action just happened and
+    // the user has a short window to reverse it (11.3).
+    AutomationProperties::SetLiveSetting(
+        &undo_text,
+        mailin_winui_sys::AutomationLiveSetting::Assertive,
+    )?;
     ui::append(&undo_banner, &undo_text)?;
     let undo_button = ui::button(
         "Undo",
@@ -1926,30 +1955,21 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
     // Icon-only reader actions: tooltips carry the shortcut, accessible names
     // carry the meaning. Text labels made this bar overflow narrow panes.
     let reply_button = ui::icon_only_button(design_tokens::glyph::SENT, "Reply")?;
-    mailin_winui_sys::AutomationProperties::SetHelpText(&reply_button, "Reply to sender (Ctrl+R)")?;
+    ui::set_help_and_tooltip(&reply_button, "Reply to sender (Ctrl+R)")?;
     let reply_all_button = ui::icon_only_button(design_tokens::glyph::REPLY_ALL, "Reply all")?;
-    mailin_winui_sys::AutomationProperties::SetHelpText(
-        &reply_all_button,
-        "Reply to all recipients (Ctrl+Shift+R)",
-    )?;
+    ui::set_help_and_tooltip(&reply_all_button, "Reply to all recipients (Ctrl+Shift+R)")?;
     let forward_button = ui::icon_only_button(design_tokens::glyph::FORWARD, "Forward")?;
-    mailin_winui_sys::AutomationProperties::SetHelpText(&forward_button, "Forward message")?;
+    ui::set_help_and_tooltip(&forward_button, "Forward message")?;
     let flag_button = ui::icon_only_button(design_tokens::glyph::STAR, "Star")?;
-    mailin_winui_sys::AutomationProperties::SetHelpText(&flag_button, "Toggle star/flag")?;
+    ui::set_help_and_tooltip(&flag_button, "Toggle star/flag")?;
     let read_button = ui::icon_only_button(design_tokens::glyph::INBOX, "Mark read")?;
-    mailin_winui_sys::AutomationProperties::SetHelpText(&read_button, "Toggle read status")?;
+    ui::set_help_and_tooltip(&read_button, "Toggle read status")?;
     let archive_button = ui::icon_only_button(design_tokens::glyph::ARCHIVE, "Archive")?;
-    mailin_winui_sys::AutomationProperties::SetHelpText(
-        &archive_button,
-        "Archive message (Ctrl+Shift+E)",
-    )?;
+    ui::set_help_and_tooltip(&archive_button, "Archive message (Ctrl+Shift+E)")?;
     let trash_button = ui::icon_only_button(design_tokens::glyph::TRASH, "Trash")?;
-    mailin_winui_sys::AutomationProperties::SetHelpText(&trash_button, "Move to trash (Delete)")?;
+    ui::set_help_and_tooltip(&trash_button, "Move to trash (Delete)")?;
     let junk_button = ui::icon_only_button(design_tokens::glyph::JUNK, "Junk")?;
-    mailin_winui_sys::AutomationProperties::SetHelpText(
-        &junk_button,
-        "Mark as junk (Ctrl+Shift+J)",
-    )?;
+    ui::set_help_and_tooltip(&junk_button, "Mark as junk (Ctrl+Shift+J)")?;
     let outbox_retry_button = ui::button("Retry", Some("Retry"), Some("Retry sending"))?;
     let outbox_discard_button = ui::button("Discard", Some("Discard"), Some("Discard message"))?;
     let outbox_edit_button = ui::button("Edit", Some("Edit"), Some("Edit message"))?;
@@ -1984,8 +2004,15 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
     ui::append(&header, &reader_cc)?;
     ui::append(&header, &reader_date)?;
 
-    let remote_panel = ui::stack(Orientation::Horizontal, 8.0)?;
-    let remote_text = ui::text("Remote content is blocked to protect your privacy.")?;
+    // Remote-content privacy prompt as a Warning InfoBar: severity icon,
+    // message, action buttons and a real close button (the old "×" text was a
+    // tiny target and not a Fluent glyph) — P1-W4 / 4.3.
+    let remote_panel =
+        mailin_winui_sys::InfoBar::new().context("could not create the remote-content InfoBar")?;
+    remote_panel.SetSeverity(mailin_winui_sys::InfoBarSeverity::Warning)?;
+    remote_panel.SetMessage("Remote content is blocked to protect your privacy.")?;
+    remote_panel.SetIsClosable(true)?;
+    remote_panel.SetIsOpen(false)?;
     let remote_once = ui::button(
         "Load once",
         Some("Load once"),
@@ -1996,13 +2023,11 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
         Some("Always allow sender"),
         Some("Always load remote content from this sender"),
     )?;
-    let remote_dismiss = ui::button("×", Some("Dismiss"), Some("Not now"))?;
-    ui::padding(&remote_dismiss, 8.0, 2.0, 8.0, 2.0)?;
-    ui::append(&remote_panel, &remote_text)?;
-    ui::append(&remote_panel, &remote_once)?;
-    ui::append(&remote_panel, &remote_trust)?;
-    ui::append(&remote_panel, &remote_dismiss)?;
-    ui::set_visible(&remote_panel, false)?;
+    let remote_actions = ui::stack_sm(Orientation::Horizontal)?;
+    ui::append(&remote_actions, &remote_once)?;
+    ui::append(&remote_actions, &remote_trust)?;
+    let remote_content: windows_core::IInspectable = remote_actions.cast()?;
+    remote_panel.SetContent(&remote_content)?;
     ui::append(&header, &remote_panel)?;
 
     // PGP: the body is replaced with a Decrypt/Verify action until the user
@@ -2118,6 +2143,7 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
 
     let account_combo_for_size = account_combo.clone();
     let sync_status_for_size = sync_status.clone();
+    let sync_ring_for_size = sync_ring.clone();
     let search_for_size = search.clone();
     let compact_for_size = Rc::clone(&compact_toolbar);
     let has_accounts_for_size = Rc::clone(&has_accounts);
@@ -2157,6 +2183,9 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
         let show_account_chrome = has_accounts_for_size.get();
         let _ = ui::set_visible(&account_combo_for_size, show_account_chrome && !compact);
         let _ = ui::set_visible(&sync_status_for_size, show_account_chrome && !compact);
+        // The ring follows the status text: hidden in compact mode. Its active
+        // state is preserved so it resumes spinning when the toolbar widens.
+        let _ = ui::set_visible(&sync_ring_for_size, show_account_chrome && !compact);
         if let Ok(element) = search_for_size.cast::<FrameworkElement>() {
             let _ = element.SetWidth(if compact { 120.0 } else { 220.0 });
         }
@@ -2296,7 +2325,6 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
             window: window.clone(),
             theme_root: root.clone().cast()?,
             title,
-            banner_row,
             banner,
             banner_details,
             banner_retry,
@@ -2347,7 +2375,6 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
             remote_panel,
             remote_once,
             remote_trust,
-            remote_dismiss,
             pgp_panel,
             pgp_status,
             pgp_action,
@@ -2375,6 +2402,7 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
             outbox_discard_button,
             outbox_edit_button,
             sync_status,
+            sync_ring,
             undo_banner,
             undo_button,
             shortcuts_window: std::cell::RefCell::new(None),

@@ -341,6 +341,14 @@ impl MainWindow {
             let _ = self.widgets.sync_status.SetForeground(&brush);
         }
         let _ = AutomationProperties::SetHelpText(&self.widgets.sync_status, &detail_summary);
+        // Spin the progress ring while any account is syncing. It stays hidden
+        // in compact mode (the size handler owns visibility there).
+        let syncing_now = !syncing.is_empty();
+        let _ = self.widgets.sync_ring.SetIsActive(syncing_now);
+        let _ = ui::set_visible(
+            &self.widgets.sync_ring,
+            syncing_now && !self.compact_toolbar.get(),
+        );
 
         // Keep the cached list visible during a refresh; show a small,
         // time-stamped cue instead of replacing the content with a spinner.
