@@ -273,3 +273,79 @@ Windows.Storage.StorageFile
 Windows.UI.Core.CorePhysicalKeyStatus
 Windows.UI.ViewManagement.IAccessibilitySettings
 Windows.Data.Xml.Dom.IXmlDocumentIO
+
+
+// P1-0 (UX audit remediation): native Fluent feedback, commands, input and
+// chrome. Dependency-only interfaces get empty vtables, so every I* interface
+// the app calls is listed explicitly (same trap as IWindowSizeChangedEventArgs).
+
+// Status and progress
+Microsoft.UI.Xaml.Controls.InfoBar
+Microsoft.UI.Xaml.Controls.IInfoBar
+Microsoft.UI.Xaml.Controls.IInfoBarFactory
+Microsoft.UI.Xaml.Controls.IInfoBarStatics
+Microsoft.UI.Xaml.Controls.InfoBarSeverity
+Microsoft.UI.Xaml.Controls.InfoBarClosingEventArgs
+Microsoft.UI.Xaml.Controls.IInfoBarClosingEventArgs
+Microsoft.UI.Xaml.Controls.InfoBarClosedEventArgs
+Microsoft.UI.Xaml.Controls.IInfoBarClosedEventArgs
+Microsoft.UI.Xaml.Controls.ProgressRing
+Microsoft.UI.Xaml.Controls.IProgressRing
+Microsoft.UI.Xaml.Controls.IProgressRingFactory
+Microsoft.UI.Xaml.Controls.ProgressBar
+Microsoft.UI.Xaml.Controls.IProgressBar
+Microsoft.UI.Xaml.Controls.IProgressBarFactory
+
+// Tooltips (HelpText is not a tooltip; icon-only buttons need these)
+Microsoft.UI.Xaml.Controls.ToolTip
+Microsoft.UI.Xaml.Controls.IToolTip
+Microsoft.UI.Xaml.Controls.IToolTipFactory
+Microsoft.UI.Xaml.Controls.ToolTipService
+Microsoft.UI.Xaml.Controls.IToolTipServiceStatics
+
+// Command bars with dynamic overflow
+Microsoft.UI.Xaml.Controls.CommandBar
+Microsoft.UI.Xaml.Controls.ICommandBar
+Microsoft.UI.Xaml.Controls.ICommandBarFactory
+Microsoft.UI.Xaml.Controls.ICommandBarStatics
+Microsoft.UI.Xaml.Controls.AppBarButton
+Microsoft.UI.Xaml.Controls.IAppBarButton
+Microsoft.UI.Xaml.Controls.IAppBarButtonFactory
+Microsoft.UI.Xaml.Controls.AppBarToggleButton
+Microsoft.UI.Xaml.Controls.IAppBarToggleButton
+Microsoft.UI.Xaml.Controls.IAppBarToggleButtonFactory
+Microsoft.UI.Xaml.Controls.AppBarSeparator
+Microsoft.UI.Xaml.Controls.IAppBarSeparator
+Microsoft.UI.Xaml.Controls.IAppBarSeparatorFactory
+
+// Numeric input and disclosure
+Microsoft.UI.Xaml.Controls.NumberBox
+Microsoft.UI.Xaml.Controls.INumberBox
+Microsoft.UI.Xaml.Controls.INumberBoxFactory
+Microsoft.UI.Xaml.Controls.NumberBoxSpinButtonPlacementMode
+Microsoft.UI.Xaml.Controls.Expander
+Microsoft.UI.Xaml.Controls.IExpander
+Microsoft.UI.Xaml.Controls.IExpanderFactory
+Microsoft.UI.Xaml.Controls.ExpanderCollapsedEventArgs
+Microsoft.UI.Xaml.Controls.IExpanderCollapsedEventArgs
+
+// Menu grouping and state
+Microsoft.UI.Xaml.Controls.MenuFlyoutSubItem
+Microsoft.UI.Xaml.Controls.IMenuFlyoutSubItem
+Microsoft.UI.Xaml.Controls.MenuFlyoutSeparator
+Microsoft.UI.Xaml.Controls.IMenuFlyoutSeparator
+Microsoft.UI.Xaml.Controls.ToggleMenuFlyoutItem
+Microsoft.UI.Xaml.Controls.IToggleMenuFlyoutItem
+
+// Window materials and caption buttons
+Microsoft.UI.Xaml.Media.SystemBackdrop
+Microsoft.UI.Xaml.Media.ISystemBackdrop
+Microsoft.UI.Xaml.Media.MicaBackdrop
+Microsoft.UI.Xaml.Media.IMicaBackdrop
+Microsoft.UI.Xaml.Media.IMicaBackdropFactory
+Microsoft.UI.Xaml.Media.DesktopAcrylicBackdrop
+Microsoft.UI.Xaml.Media.IDesktopAcrylicBackdrop
+Microsoft.UI.Xaml.Media.IDesktopAcrylicBackdropFactory
+Microsoft.UI.Windowing.AppWindowTitleBar
+Microsoft.UI.Windowing.IAppWindowTitleBar
+Microsoft.UI.Windowing.IAppWindowTitleBarStatics
