@@ -285,6 +285,10 @@ pub struct MainWindow {
     rows_by_id: std::cell::RefCell<HashMap<MessageId, Button>>,
     /// Quick-action bars of the currently rendered rows, keyed by id.
     actions_by_id: std::cell::RefCell<HashMap<MessageId, StackPanel>>,
+    /// Rendered message rows kept across refreshes so an unchanged message is
+    /// not torn down and rebuilt on every sync event (P1-W2). Keyed by id;
+    /// each entry carries a content signature so a changed message rebuilds.
+    rendered_rows: std::cell::RefCell<HashMap<MessageId, RenderedMessageRow>>,
     /// Whether the find bar of the reader is open.
     find_open: std::cell::Cell<bool>,
     /// Reader WebView2 readiness: documents are only navigated once the
@@ -963,6 +967,8 @@ mod events;
 mod folders;
 mod messages;
 mod reader;
+
+use messages::RenderedMessageRow;
 
 /// Register a keyboard accelerator on an element of the window.
 ///
@@ -2311,6 +2317,7 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
         checkboxes: std::cell::RefCell::new(Vec::new()),
         rows_by_id: std::cell::RefCell::new(HashMap::new()),
         actions_by_id: std::cell::RefCell::new(HashMap::new()),
+        rendered_rows: std::cell::RefCell::new(HashMap::new()),
         find_open: std::cell::Cell::new(false),
         reader_ready: std::cell::Cell::new(false),
         reader_failed: std::cell::Cell::new(false),

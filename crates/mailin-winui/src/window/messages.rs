@@ -185,6 +185,8 @@ impl MainWindow {
         let empty = entries.is_empty();
         self.message_events.replace();
         let _ = ui::clear(&self.widgets.message_list);
+        // Outbox rows replace the message rows; drop the reuse cache.
+        self.rendered_rows.borrow_mut().clear();
         // Outbox rows are not messages; drop any message selection behind them.
         self.reset_bulk_selection();
         for entry in &entries {
@@ -259,7 +261,6 @@ impl MainWindow {
         };
 
         self.message_events.replace();
-        let _ = ui::clear(&self.widgets.message_list);
         self.checkboxes.borrow_mut().clear();
         // The ticked set never outlives the rows that are on screen.
         let visible: BTreeSet<MessageId> = messages.iter().map(|message| message.id).collect();
@@ -276,109 +277,72 @@ impl MainWindow {
         }
         self.rows_by_id.borrow_mut().clear();
         self.actions_by_id.borrow_mut().clear();
-        let quick_actions_enabled = self.app.config().ui.quick_actions;
-        let quick_action_items = self.app.config().ui.quick_action_items.clone();
+        let density = self.app.config().ui.message_list_density;
+        // Reuse unchanged rows across refreshes (P1-W2): take the old cache,
+        // rebuild only rows whose content signature changed, and re-append the
+        // survivors in the new order. Detaching every row first lets a reused
+        // widget be re-appended without a parent conflict.
+        let mut old_rows = self
+            .rendered_rows
+            .borrow_mut()
+            .drain()
+            .collect::<HashMap<_, _>>();
+        let _ = ui::clear(&self.widgets.message_list);
         for message in &messages {
             let ticked = selected.contains(&message.id);
-            let density = self.app.config().ui.message_list_density;
-            if let Ok((row, button, checkbox, actions_bar, chevron)) = message_row(
-                message,
-                now,
-                density,
-                ticked,
-                false,
-                self.selection_mode.get(),
-            ) {
-                // The flat view does not expand threads: the control only
-                // says that the row is a thread root.
-                if let Some(chevron) = &chevron {
-                    let _ = ui::set_enabled(chevron, false);
-                    let _ = AutomationProperties::SetName(chevron, "Thread root");
-                }
-                let id = message.id;
-                let this = Rc::clone(self);
-                let open = message.clone();
-                if let Ok(revoker) = ui::on_click(&button, move || {
-                    this.set_focus(Some(id));
-                    this.open_message(open.clone())
-                }) {
-                    self.message_events.keep(revoker);
-                }
-                self.attach_message_context_menu(&button, message);
-                if let Ok(toggle) = checkbox.cast::<IToggleButton>() {
-                    if let Ok(revoker) = toggle.Checked({
-                        let this = Rc::clone(self);
-                        move |_, _| {
-                            this.set_selected(id, true);
-                            this.set_focus(Some(id));
-                        }
-                    }) {
-                        self.message_events.keep(revoker);
+            let signature = message_row_signature(message, density);
+            let rendered = match old_rows.remove(&message.id) {
+                Some(existing) if existing.signature == signature => existing,
+                _ => {
+                    let Ok((row, button, checkbox, actions_bar, chevron)) = message_row(
+                        message,
+                        now,
+                        density,
+                        ticked,
+                        false,
+                        self.selection_mode.get(),
+                    ) else {
+                        continue;
+                    };
+                    // The flat view does not expand threads: the control only
+                    // says that the row is a thread root.
+                    if let Some(chevron) = &chevron {
+                        let _ = ui::set_enabled(chevron, false);
+                        let _ = AutomationProperties::SetName(chevron, "Thread root");
                     }
-                    if let Ok(revoker) = toggle.Unchecked({
-                        let this = Rc::clone(self);
-                        move |_, _| {
-                            this.set_selected(id, false);
-                            this.set_focus(Some(id));
-                        }
-                    }) {
-                        self.message_events.keep(revoker);
+                    let events = ui::Revokers::default();
+                    self.wire_message_row(
+                        message,
+                        &row,
+                        &button,
+                        &checkbox,
+                        &actions_bar,
+                        &chevron,
+                        None,
+                        &events,
+                    );
+                    RenderedMessageRow {
+                        row,
+                        button,
+                        checkbox,
+                        actions_bar,
+                        signature,
+                        events,
                     }
                 }
-                // Quick actions: populate the bar and wire hover handlers.
-                if quick_actions_enabled && let Some(actions_bar) = &actions_bar {
-                    for action in &quick_action_items {
-                        if let Ok(btn) =
-                            ui::button(action.label(), Some(action.label()), Some(action.label()))
-                        {
-                            let this = Rc::clone(self);
-                            let action = *action;
-                            let mid = id;
-                            if let Ok(revoker) = ui::on_click(&btn, move || {
-                                this.run_quick_action(action, mid);
-                            }) {
-                                self.message_events.keep(revoker);
-                            }
-                            let _ = ui::append(actions_bar, &btn);
-                        }
-                    }
-                    // PointerEntered → show actions bar.
-                    if let Ok(element) = row.cast::<mailin_winui_sys::IUIElement>() {
-                        let bar = actions_bar.clone();
-                        if let Ok(revoker) = element.PointerEntered(move |_, _| {
-                            let _ = ui::set_visible(&bar, true);
-                        }) {
-                            self.message_events.keep(revoker);
-                        }
-                        // PointerExited → hide actions bar.
-                        let bar = actions_bar.clone();
-                        if let Ok(revoker) = element.PointerExited(move |_, _| {
-                            let _ = ui::set_visible(&bar, false);
-                        }) {
-                            self.message_events.keep(revoker);
-                        }
-                    }
-                }
-                self.checkboxes.borrow_mut().push(checkbox);
-                self.rows_by_id.borrow_mut().insert(id, button.clone());
-                if let Some(bar) = &actions_bar {
-                    self.actions_by_id.borrow_mut().insert(id, bar.clone());
-                }
-                // U22: the row is focusable by keyboard; moving XAML focus
-                // onto it moves the keyboard cursor too (and reveals the
-                // row's quick actions via `set_focus`).
-                if let Ok(element) = button.cast::<mailin_winui_sys::IUIElement>() {
-                    let this_weak = Rc::downgrade(self);
-                    if let Ok(revoker) = element.GotFocus(move |_, _| {
-                        if let Some(this) = this_weak.upgrade() {
-                            this.set_focus(Some(id));
-                        }
-                    }) {
-                        self.message_events.keep(revoker);
-                    }
-                }
-                let _ = ui::append(&self.widgets.message_list, &row);
+            };
+            self.sync_rendered_row(&rendered, ticked);
+            self.checkboxes.borrow_mut().push(rendered.checkbox.clone());
+            self.rows_by_id
+                .borrow_mut()
+                .insert(message.id, rendered.button.clone());
+            if let Some(bar) = &rendered.actions_bar {
+                self.actions_by_id
+                    .borrow_mut()
+                    .insert(message.id, bar.clone());
             }
+            let _ = ui::append(&self.widgets.message_list, &rendered.row);
+            self.rendered_rows.borrow_mut().insert(message.id, rendered);
         }
         self.state().messages = messages;
         self.state().has_more = more;
@@ -441,7 +405,6 @@ impl MainWindow {
         };
 
         self.message_events.replace();
-        let _ = ui::clear(&self.widgets.message_list);
         self.checkboxes.borrow_mut().clear();
         self.rows_by_id.borrow_mut().clear();
         self.actions_by_id.borrow_mut().clear();
@@ -457,11 +420,16 @@ impl MainWindow {
             let mut state = self.state();
             state.focus = focus;
         }
-        let quick_actions_enabled = self.app.config().ui.quick_actions;
-        let quick_action_items = self.app.config().ui.quick_action_items.clone();
+        let density = self.app.config().ui.message_list_density;
+        // Reuse unchanged rows across refreshes (P1-W2), as in the flat view.
+        let mut old_rows = self
+            .rendered_rows
+            .borrow_mut()
+            .drain()
+            .collect::<HashMap<_, _>>();
+        let _ = ui::clear(&self.widgets.message_list);
         for message in &flat_messages {
             let ticked = selected.contains(&message.id);
-            let density = self.app.config().ui.message_list_density;
             let root_key = message
                 .thread_root_key
                 .as_ref()
@@ -470,121 +438,59 @@ impl MainWindow {
             let thread_expanded = root_key
                 .as_ref()
                 .is_some_and(|key| self.state().expanded_threads.contains(key));
-            if let Ok((row, button, checkbox, actions_bar, chevron)) = message_row(
-                message,
-                now,
-                density,
-                ticked,
-                thread_expanded,
-                self.selection_mode.get(),
-            ) {
-                // The chevron expands and collapses the thread.
-                if let Some(chevron) = &chevron
-                    && let Some(key) = root_key
-                    && let Ok(toggle) = chevron.cast::<IToggleButton>()
-                {
-                    let key_expand = key.clone();
-                    if let Ok(revoker) = toggle.Checked({
-                        let this = Rc::clone(self);
-                        move |_, _| this.set_thread_expanded(&key_expand, true)
-                    }) {
-                        self.message_events.keep(revoker);
-                    }
-                    if let Ok(revoker) = toggle.Unchecked({
-                        let this = Rc::clone(self);
-                        move |_, _| this.set_thread_expanded(&key, false)
-                    }) {
-                        self.message_events.keep(revoker);
-                    }
-                }
-                let id = message.id;
-                let this = Rc::clone(self);
-                let open = message.clone();
-                if let Ok(revoker) = ui::on_click(&button, move || {
-                    this.set_focus(Some(id));
-                    this.open_message(open.clone())
-                }) {
-                    self.message_events.keep(revoker);
-                }
-                self.attach_message_context_menu(&button, message);
-                if let Ok(toggle) = checkbox.cast::<IToggleButton>() {
-                    if let Ok(revoker) = toggle.Checked({
-                        let this = Rc::clone(self);
-                        move |_, _| {
-                            this.set_selected(id, true);
-                            this.set_focus(Some(id));
-                        }
-                    }) {
-                        self.message_events.keep(revoker);
-                    }
-                    if let Ok(revoker) = toggle.Unchecked({
-                        let this = Rc::clone(self);
-                        move |_, _| {
-                            this.set_selected(id, false);
-                            this.set_focus(Some(id));
-                        }
-                    }) {
-                        self.message_events.keep(revoker);
+            // The chevron's expanded state changes the row's appearance, so it
+            // is part of the reuse signature.
+            let signature = format!(
+                "{}|{}",
+                message_row_signature(message, density),
+                thread_expanded
+            );
+            let rendered = match old_rows.remove(&message.id) {
+                Some(existing) if existing.signature == signature => existing,
+                _ => {
+                    let Ok((row, button, checkbox, actions_bar, chevron)) = message_row(
+                        message,
+                        now,
+                        density,
+                        ticked,
+                        thread_expanded,
+                        self.selection_mode.get(),
+                    ) else {
+                        continue;
+                    };
+                    let events = ui::Revokers::default();
+                    self.wire_message_row(
+                        message,
+                        &row,
+                        &button,
+                        &checkbox,
+                        &actions_bar,
+                        &chevron,
+                        root_key.as_deref(),
+                        &events,
+                    );
+                    RenderedMessageRow {
+                        row,
+                        button,
+                        checkbox,
+                        actions_bar,
+                        signature,
+                        events,
                     }
                 }
-                // Quick actions: populate the bar and wire hover handlers.
-                if quick_actions_enabled && let Some(actions_bar) = &actions_bar {
-                    for action in &quick_action_items {
-                        if let Ok(btn) =
-                            ui::button(action.label(), Some(action.label()), Some(action.label()))
-                        {
-                            let this = Rc::clone(self);
-                            let action = *action;
-                            let mid = id;
-                            if let Ok(revoker) = ui::on_click(&btn, move || {
-                                this.run_quick_action(action, mid);
-                            }) {
-                                self.message_events.keep(revoker);
-                            }
-                            let _ = ui::append(actions_bar, &btn);
-                        }
-                    }
-                    // PointerEntered → show actions bar.
-                    if let Ok(element) = row.cast::<mailin_winui_sys::IUIElement>() {
-                        let bar = actions_bar.clone();
-                        if let Ok(revoker) = element.PointerEntered(move |_, _| {
-                            let _ = ui::set_visible(&bar, true);
-                        }) {
-                            self.message_events.keep(revoker);
-                        }
-                        // PointerExited → hide actions bar.
-                        let bar = actions_bar.clone();
-                        if let Ok(revoker) = element.PointerExited(move |_, _| {
-                            let _ = ui::set_visible(&bar, false);
-                        }) {
-                            self.message_events.keep(revoker);
-                        }
-                    }
-                }
-                // U22: the row is focusable by keyboard; moving XAML focus
-                // onto it moves the keyboard cursor too (and reveals the
-                // row's quick actions via `set_focus`).
-                if let Ok(element) = button.cast::<mailin_winui_sys::IUIElement>() {
-                    let this_weak = Rc::downgrade(self);
-                    if let Ok(revoker) = element.GotFocus(move |_, _| {
-                        if let Some(this) = this_weak.upgrade() {
-                            this.set_focus(Some(id));
-                        }
-                    }) {
-                        self.message_events.keep(revoker);
-                    }
-                }
-                self.checkboxes.borrow_mut().push(checkbox);
-                self.rows_by_id
+            };
+            self.sync_rendered_row(&rendered, ticked);
+            self.checkboxes.borrow_mut().push(rendered.checkbox.clone());
+            self.rows_by_id
+                .borrow_mut()
+                .insert(message.id, rendered.button.clone());
+            if let Some(bar) = &rendered.actions_bar {
+                self.actions_by_id
                     .borrow_mut()
-                    .insert(message.id, button.clone());
-                if let Some(bar) = &actions_bar {
-                    self.actions_by_id
-                        .borrow_mut()
-                        .insert(message.id, bar.clone());
-                }
-                let _ = ui::append(&self.widgets.message_list, &row);
+                    .insert(message.id, bar.clone());
             }
+            let _ = ui::append(&self.widgets.message_list, &rendered.row);
+            self.rendered_rows.borrow_mut().insert(message.id, rendered);
         }
         self.state().messages = flat_messages;
         // The threaded view loads the whole flattened list; there is no
@@ -624,6 +530,7 @@ impl MainWindow {
     pub(super) fn clear_messages(self: &Rc<Self>) {
         self.message_events.replace();
         let _ = ui::clear(&self.widgets.message_list);
+        self.rendered_rows.borrow_mut().clear();
         self.reset_bulk_selection();
         {
             let mut state = self.state();
@@ -721,6 +628,7 @@ impl MainWindow {
         self: &Rc<Self>,
         button: &Button,
         message: &MessageHeader,
+        events: &ui::Revokers,
     ) {
         let Ok(flyout) = MenuFlyout::new() else {
             return;
@@ -810,7 +718,7 @@ impl MainWindow {
             };
             let _ = item.SetText(label);
             if let Ok(revoker) = item.Click(move |_, _| handler()) {
-                self.message_events.keep(revoker);
+                events.keep(revoker);
             }
             if let Ok(base) = item.cast::<mailin_winui_sys::MenuFlyoutItemBase>() {
                 let _ = flyout.Items().and_then(|items| items.Append(&base));
@@ -823,6 +731,183 @@ impl MainWindow {
             let _ = element.SetContextFlyout(&base);
         }
     }
+
+    /// Wire a freshly built message row's handlers (open, context menu,
+    /// selection checkbox, quick actions, keyboard focus, and the thread
+    /// chevron when present). Called only for newly built rows; reused rows
+    /// keep their existing handlers. Subscriptions go into `events`, which is
+    /// owned by the rendered row so they survive `message_events.replace()`
+    /// and are dropped only when the row itself goes (P1-W2).
+    #[allow(clippy::too_many_arguments)]
+    fn wire_message_row(
+        self: &Rc<Self>,
+        message: &MessageHeader,
+        row: &Grid,
+        button: &Button,
+        checkbox: &CheckBox,
+        actions_bar: &Option<StackPanel>,
+        chevron: &Option<mailin_winui_sys::ToggleButton>,
+        thread_key: Option<&str>,
+        events: &ui::Revokers,
+    ) {
+        // The thread chevron expands and collapses the thread (threaded view).
+        if let (Some(chevron), Some(key)) = (chevron, thread_key) {
+            self.wire_thread_chevron(chevron, key, events);
+        }
+        let id = message.id;
+        let this = Rc::clone(self);
+        let open = message.clone();
+        if let Ok(revoker) = ui::on_click(button, move || {
+            this.set_focus(Some(id));
+            this.open_message(open.clone())
+        }) {
+            events.keep(revoker);
+        }
+        self.attach_message_context_menu(button, message, events);
+        if let Ok(toggle) = checkbox.cast::<IToggleButton>() {
+            if let Ok(revoker) = toggle.Checked({
+                let this = Rc::clone(self);
+                move |_, _| {
+                    this.set_selected(id, true);
+                    this.set_focus(Some(id));
+                }
+            }) {
+                events.keep(revoker);
+            }
+            if let Ok(revoker) = toggle.Unchecked({
+                let this = Rc::clone(self);
+                move |_, _| {
+                    this.set_selected(id, false);
+                    this.set_focus(Some(id));
+                }
+            }) {
+                events.keep(revoker);
+            }
+        }
+        // Quick actions: populate the bar and wire hover handlers.
+        let quick_actions_enabled = self.app.config().ui.quick_actions;
+        let quick_action_items = self.app.config().ui.quick_action_items.clone();
+        if quick_actions_enabled && let Some(actions_bar) = actions_bar {
+            for action in &quick_action_items {
+                if let Ok(btn) =
+                    ui::button(action.label(), Some(action.label()), Some(action.label()))
+                {
+                    let this = Rc::clone(self);
+                    let action = *action;
+                    let mid = id;
+                    if let Ok(revoker) = ui::on_click(&btn, move || {
+                        this.run_quick_action(action, mid);
+                    }) {
+                        events.keep(revoker);
+                    }
+                    let _ = ui::append(actions_bar, &btn);
+                }
+            }
+            // PointerEntered → show actions bar; PointerExited → hide it.
+            if let Ok(element) = row.cast::<mailin_winui_sys::IUIElement>() {
+                let bar = actions_bar.clone();
+                if let Ok(revoker) = element.PointerEntered(move |_, _| {
+                    let _ = ui::set_visible(&bar, true);
+                }) {
+                    events.keep(revoker);
+                }
+                let bar = actions_bar.clone();
+                if let Ok(revoker) = element.PointerExited(move |_, _| {
+                    let _ = ui::set_visible(&bar, false);
+                }) {
+                    events.keep(revoker);
+                }
+            }
+        }
+        // U22: the row is focusable by keyboard; moving XAML focus onto it
+        // moves the keyboard cursor too (and reveals the row's quick actions).
+        if let Ok(element) = button.cast::<mailin_winui_sys::IUIElement>() {
+            let this_weak = Rc::downgrade(self);
+            if let Ok(revoker) = element.GotFocus(move |_, _| {
+                if let Some(this) = this_weak.upgrade() {
+                    this.set_focus(Some(id));
+                }
+            }) {
+                events.keep(revoker);
+            }
+        }
+    }
+
+    /// Wire the thread chevron of a freshly built threaded row.
+    fn wire_thread_chevron(
+        self: &Rc<Self>,
+        chevron: &mailin_winui_sys::ToggleButton,
+        key: &str,
+        events: &ui::Revokers,
+    ) {
+        let key_expand = key.to_owned();
+        if let Ok(revoker) = chevron.Checked({
+            let this = Rc::clone(self);
+            move |_, _| this.set_thread_expanded(&key_expand, true)
+        }) {
+            events.keep(revoker);
+        }
+        let key_collapse = key.to_owned();
+        if let Ok(revoker) = chevron.Unchecked({
+            let this = Rc::clone(self);
+            move |_, _| this.set_thread_expanded(&key_collapse, false)
+        }) {
+            events.keep(revoker);
+        }
+    }
+
+    /// Bring a reused row's transient state in line with the current view:
+    /// checkbox tick, selection-mode visibility and tab stop (P1-W2).
+    fn sync_rendered_row(&self, rendered: &RenderedMessageRow, ticked: bool) {
+        if let Ok(toggle) = rendered.checkbox.cast::<IToggleButton>() {
+            let _ = toggle.SetIsChecked(Some(ticked));
+        }
+        let mode = self.selection_mode.get();
+        let _ = ui::set_visible(&rendered.checkbox, mode);
+        if let Ok(element) = rendered.checkbox.cast::<IUIElement>() {
+            let _ = element.SetIsTabStop(mode);
+        }
+    }
+}
+
+/// A rendered message row kept across refreshes (P1-W2). `signature` captures
+/// everything that affects the row's appearance or handlers; when it changes
+/// the row is rebuilt, otherwise the existing widgets are reused in place.
+/// `events` owns the row's handler subscriptions so they survive the list-wide
+/// `message_events.replace()` and are dropped only when the row itself goes.
+pub(super) struct RenderedMessageRow {
+    pub row: Grid,
+    pub button: Button,
+    pub checkbox: CheckBox,
+    pub actions_bar: Option<StackPanel>,
+    pub signature: String,
+    /// Held for its lifetime only: dropping it unsubscribes the row's handlers
+    /// when the row is removed from the cache (never read directly).
+    #[allow(dead_code)]
+    pub events: ui::Revokers,
+}
+
+/// Content signature for row reuse: identity plus every field the row renders
+/// or wires a handler from. Flags are included so a read/star change rebuilds
+/// the row (dot, weight, automation name, context-menu labels); attachment,
+/// timestamp and thread fields are included because the row renders them.
+fn message_row_signature(message: &MessageHeader, density: MessageListDensity) -> String {
+    format!(
+        "{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        message.id.0,
+        density,
+        message.flags.join(","),
+        message.subject,
+        message.from_name.as_deref().unwrap_or(""),
+        message.from_addr.as_deref().unwrap_or(""),
+        message.snippet.as_deref().unwrap_or(""),
+        message.sent_at.unwrap_or(message.received_at),
+        message.has_attachments,
+        message.thread_reply_count,
+        message.thread_depth,
+        message.thread_root_key.as_deref().unwrap_or(""),
+        message.message_id.as_deref().unwrap_or(""),
+    )
 }
 
 /// Everything the message-list worker needs, captured on the UI thread.
@@ -982,5 +1067,73 @@ fn fetch_messages(mailin: &Arc<mailin_core::client::Mailin>, p: &FetchParams) ->
             }
         }
         Err(error) => MessageFetch::Failed(error.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn header() -> MessageHeader {
+        MessageHeader {
+            id: MessageId(1),
+            folder_id: FolderId(1),
+            uid: 1,
+            message_id: Some("<test@example.com>".into()),
+            thread_key: None,
+            thread_root_key: None,
+            thread_reply_count: 0,
+            thread_depth: 0,
+            subject: "Test".into(),
+            from_name: Some("Bob".into()),
+            from_addr: Some("bob@example.com".into()),
+            to_addrs: "ada@example.com".into(),
+            cc_addrs: "".into(),
+            sent_at: Some(0),
+            received_at: 0,
+            snippet: Some("Hello".into()),
+            size: Some(100),
+            flags: vec![],
+            has_attachments: false,
+            body_fetched: false,
+        }
+    }
+
+    #[test]
+    fn row_signature_is_stable_for_unchanged_content() {
+        let a = message_row_signature(&header(), MessageListDensity::Comfortable);
+        let b = message_row_signature(&header(), MessageListDensity::Comfortable);
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn row_signature_changes_with_rendered_fields() {
+        let base = message_row_signature(&header(), MessageListDensity::Comfortable);
+        // A flag change (read/star) must rebuild the row.
+        let mut flagged = header();
+        flagged.flags = vec!["\\Flagged".into()];
+        assert_ne!(
+            base,
+            message_row_signature(&flagged, MessageListDensity::Comfortable)
+        );
+        // Density changes the row layout.
+        assert_ne!(
+            base,
+            message_row_signature(&header(), MessageListDensity::Compact)
+        );
+        // Subject and snippet are rendered.
+        let mut edited = header();
+        edited.subject = "Different".into();
+        assert_ne!(
+            base,
+            message_row_signature(&edited, MessageListDensity::Comfortable)
+        );
+        // A different message is a different row.
+        let mut other = header();
+        other.id = MessageId(2);
+        assert_ne!(
+            base,
+            message_row_signature(&other, MessageListDensity::Comfortable)
+        );
     }
 }
