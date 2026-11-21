@@ -472,7 +472,7 @@ pub fn show_preferences(
     let quick_item_defs = [
         (QuickAction::Archive, "Quick action: Archive"),
         (QuickAction::Delete, "Quick action: Delete"),
-        (QuickAction::Flag, "Quick action: Flag"),
+        (QuickAction::Flag, "Quick action: Star"),
         (QuickAction::MarkRead, "Quick action: Mark read"),
         (QuickAction::MarkUnread, "Quick action: Mark unread"),
         (QuickAction::Junk, "Quick action: Mark as junk"),

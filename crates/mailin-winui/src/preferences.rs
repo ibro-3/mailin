@@ -612,8 +612,8 @@ fn create_general_section(config: &Config) -> Result<(StackPanel, GeneralRows)> 
     )?;
     ui::append(&panel, &row)?;
     let (row, quick_action_flag) = quick_row(
-        "Flag",
-        "Show the flag action on message rows",
+        "Star",
+        "Show the star action on message rows",
         QuickAction::Flag,
     )?;
     ui::append(&panel, &row)?;

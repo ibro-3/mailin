@@ -207,14 +207,17 @@ pub enum QuickAction {
 }
 
 impl QuickAction {
-    /// Short label used on the button.
+    /// Short label used on the button. The user-facing term is "Star" (the
+    /// glyph and bulk/reader UI already say star); the enum keeps its `Flag`
+    /// name so stored configuration and the IMAP `\Flagged` wire flag are
+    /// unchanged.
     pub const fn label(self) -> &'static str {
         match self {
             Self::Archive => "Archive",
             Self::Delete => "Delete",
             Self::Junk => "Junk",
-            Self::Flag => "Flag",
-            Self::Unflag => "Unflag",
+            Self::Flag => "Star",
+            Self::Unflag => "Unstar",
             Self::MarkRead => "Read",
             Self::MarkUnread => "Unread",
         }

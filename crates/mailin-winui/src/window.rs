@@ -1967,7 +1967,7 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
     let forward_button = ui::icon_only_button(design_tokens::glyph::FORWARD, "Forward")?;
     ui::set_help_and_tooltip(&forward_button, "Forward message")?;
     let flag_button = ui::icon_only_button(design_tokens::glyph::STAR, "Star")?;
-    ui::set_help_and_tooltip(&flag_button, "Toggle star/flag")?;
+    ui::set_help_and_tooltip(&flag_button, "Toggle star")?;
     let read_button = ui::icon_only_button(design_tokens::glyph::INBOX, "Mark read")?;
     ui::set_help_and_tooltip(&read_button, "Toggle read status")?;
     let archive_button = ui::icon_only_button(design_tokens::glyph::ARCHIVE, "Archive")?;
