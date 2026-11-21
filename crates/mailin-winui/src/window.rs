@@ -2561,6 +2561,7 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
         let add_item = |label: &str,
                         glyph: &str,
                         accel: &str,
+                        access_key: &str,
                         handler: Box<dyn Fn() + 'static>|
          -> Result<()> {
             let item = MenuFlyoutItem::new()?;
@@ -2570,6 +2571,10 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
             let icon: mailin_winui_sys::IconElement = ui::font_icon(glyph)?.cast()?;
             item.SetIcon(&icon)?;
             item.SetKeyboardAcceleratorTextOverride(accel)?;
+            // Alt+letter access key when the menu is open (9.4).
+            if !access_key.is_empty() {
+                mailin_winui_sys::AutomationProperties::SetAccessKey(&item, access_key)?;
+            }
             let revoker = item.Click(move |_, _| handler())?;
             this.events.keep(revoker);
             let base: mailin_winui_sys::MenuFlyoutItemBase = item.cast()?;
@@ -2580,6 +2585,7 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
             "Settings",
             design_tokens::glyph::SETTINGS,
             "Ctrl+,",
+            "S",
             Box::new({
                 let this = Rc::downgrade(&this);
                 move || {
@@ -2593,6 +2599,7 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
             "Keyboard shortcuts",
             design_tokens::glyph::KEYBOARD,
             "F1",
+            "K",
             Box::new({
                 let this = Rc::downgrade(&this);
                 move || {
@@ -2606,6 +2613,7 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
             "About Mailin",
             design_tokens::glyph::INFO,
             "",
+            "A",
             Box::new({
                 let this = Rc::downgrade(&this);
                 move || {
