@@ -20,6 +20,7 @@ pub(super) enum LoadedAttachment {
 pub(super) fn queue_attachment(
     app: &Rc<AppState>,
     toast: &adw::ToastOverlay,
+    live_region: &gtk::Label,
     pending: &Rc<RefCell<Vec<PendingAttachment>>>,
     message_id: MessageId,
     attachment: &AttachmentMeta,
@@ -48,7 +49,11 @@ pub(super) fn queue_attachment(
     }
     app.engine.refresh_body(message_id);
     if target_dir.is_none() {
-        toast.add_toast(adw::Toast::new("Downloading attachment…"));
+        add_announced_toast(
+            toast,
+            live_region,
+            adw::Toast::new("Downloading attachment…"),
+        );
     }
 }
 
@@ -60,20 +65,22 @@ pub(super) fn request_save_attachment(
     app: Rc<AppState>,
     window: gtk::Window,
     toast: adw::ToastOverlay,
+    live_region: gtk::Label,
     pending: Rc<RefCell<Vec<PendingAttachment>>>,
     message_id: MessageId,
     attachment: AttachmentMeta,
     retry: bool,
     target_dir: Option<PathBuf>,
 ) {
-    let unavailable = |toast: &adw::ToastOverlay, target_dir: &Option<PathBuf>| {
-        let msg = if target_dir.is_some() {
-            "Couldn't download an attachment; it may no longer be available."
-        } else {
-            "Could not load the attachment; it may no longer be available."
+    let unavailable =
+        |toast: &adw::ToastOverlay, live_region: &gtk::Label, target_dir: &Option<PathBuf>| {
+            let msg = if target_dir.is_some() {
+                "Couldn't download an attachment; it may no longer be available."
+            } else {
+                "Could not load the attachment; it may no longer be available."
+            };
+            add_announced_toast(toast, live_region, adw::Toast::new(msg));
         };
-        toast.add_toast(adw::Toast::new(msg));
-    };
     // Reading the attachment pulls the whole blob out of the store and
     // writing it moves the bytes to disk: both happen on a worker so the
     // window never freezes on a large attachment.
@@ -106,25 +113,39 @@ pub(super) fn request_save_attachment(
                 // Progress reported by caller for batch saves.
             }
             Ok(Ok(Some(LoadedAttachment::Bytes(bytes)))) => {
-                save_attachment_dialog(&window, &toast, &attachment, bytes);
+                save_attachment_dialog(&window, &toast, &live_region, &attachment, bytes);
             }
             Ok(Ok(None)) => {
                 if retry {
-                    unavailable(&toast, &target_dir);
+                    unavailable(&toast, &live_region, &target_dir);
                 } else {
-                    queue_attachment(&app, &toast, &pending, message_id, &attachment, &target_dir);
+                    queue_attachment(
+                        &app,
+                        &toast,
+                        &live_region,
+                        &pending,
+                        message_id,
+                        &attachment,
+                        &target_dir,
+                    );
                 }
             }
             Ok(Err(error)) => {
-                toast.add_toast(adw::Toast::new(&format!(
-                    "Could not read the attachment: {error}"
-                )));
+                add_announced_toast(
+                    &toast,
+                    &live_region,
+                    adw::Toast::new(&format!("Could not read the attachment: {error}")),
+                );
             }
             Err(failed) => {
-                toast.add_toast(adw::Toast::new(&format!(
-                    "Could not read the attachment: {}",
-                    failed.message
-                )));
+                add_announced_toast(
+                    &toast,
+                    &live_region,
+                    adw::Toast::new(&format!(
+                        "Could not read the attachment: {}",
+                        failed.message
+                    )),
+                );
             }
         },
     );
@@ -203,6 +224,7 @@ pub(super) fn save_attachment_to_dir(
 pub(super) fn save_attachment_dialog(
     window: &gtk::Window,
     toast: &adw::ToastOverlay,
+    live_region: &gtk::Label,
     attachment: &AttachmentMeta,
     data: Vec<u8>,
 ) {
@@ -211,12 +233,14 @@ pub(super) fn save_attachment_dialog(
         .initial_name(attachment.display_name())
         .build();
     let toast = toast.clone();
+    let live_region = live_region.clone();
     dialog.save(Some(window), None::<&gio::Cancellable>, move |result| {
         let Ok(file) = result else {
             return;
         };
         // Writing the attachment moves up to 50 MB to disk: do it on a
         // worker instead of blocking the UI in the dialog callback.
+        let live_region = live_region.clone();
         background::spawn_result(
             move || {
                 file.replace_contents(
@@ -229,14 +253,22 @@ pub(super) fn save_attachment_dialog(
                 .map_err(|error| error.to_string())
             },
             move |result| match result {
-                Ok(Ok(_)) => toast.add_toast(adw::Toast::new("Attachment saved")),
-                Ok(Err(error)) => toast.add_toast(adw::Toast::new(&format!(
-                    "Could not save the attachment: {error}"
-                ))),
-                Err(failed) => toast.add_toast(adw::Toast::new(&format!(
-                    "Could not save the attachment: {}",
-                    failed.message
-                ))),
+                Ok(Ok(_)) => {
+                    add_announced_toast(&toast, &live_region, adw::Toast::new("Attachment saved"))
+                }
+                Ok(Err(error)) => add_announced_toast(
+                    &toast,
+                    &live_region,
+                    adw::Toast::new(&format!("Could not save the attachment: {error}")),
+                ),
+                Err(failed) => add_announced_toast(
+                    &toast,
+                    &live_region,
+                    adw::Toast::new(&format!(
+                        "Could not save the attachment: {}",
+                        failed.message
+                    )),
+                ),
             },
         );
     });

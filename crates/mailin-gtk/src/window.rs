@@ -2639,7 +2639,7 @@ impl MainWindow {
 /// `AdwToast` is not announced by screen readers on its own; every toast —
 /// especially the undo toasts after destructive actions — must go through
 /// here so the feedback is heard, not just seen (X2).
-pub(super) fn add_announced_toast(
+pub(crate) fn add_announced_toast(
     overlay: &adw::ToastOverlay,
     live_region: &gtk::Label,
     toast: adw::Toast,

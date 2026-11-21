@@ -717,6 +717,12 @@ pub fn present(
     let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
     content.append(&banner);
     content.append(&page_scroller);
+    // A Status live region mirrors toast titles so screen readers hear the
+    // transient confirmations (AdwToast is not announced on its own).
+    let live_region = gtk::Label::new(None);
+    live_region.set_accessible_role(gtk::AccessibleRole::Status);
+    live_region.set_visible(false);
+    content.append(&live_region);
     // Transient confirmations (draft saved, template saved) are toasts; the
     // banner stays for persistent conditions the user must act on (P1-G2).
     let toast_overlay = adw::ToastOverlay::new();
@@ -725,8 +731,9 @@ pub fn present(
     window.set_content(Some(&toolbar));
     let compose_toast: Rc<dyn Fn(&str)> = {
         let toast_overlay = toast_overlay.clone();
+        let live_region = live_region.clone();
         Rc::new(move |text: &str| {
-            toast_overlay.add_toast(adw::Toast::new(text));
+            crate::window::add_announced_toast(&toast_overlay, &live_region, adw::Toast::new(text));
         })
     };
 

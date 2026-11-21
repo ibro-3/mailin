@@ -232,9 +232,7 @@ impl MainWindow {
                     Ok(Ok(true)) => {
                         this.remote_allowed.set(Some(message_id));
                         this.widgets.remote_panel.set_reveal_child(false);
-                        this.widgets.toast.add_toast(adw::Toast::new(&format!(
-                            "Always showing content from @{domain}"
-                        )));
+                        this.toast(&format!("Always showing content from @{domain}"));
                         this.render_body(message_id);
                     }
                     Ok(Ok(false)) => {}
@@ -840,6 +838,7 @@ impl MainWindow {
             let app = Rc::clone(&self.app);
             let window = self.widgets.window.clone().upcast::<gtk::Window>();
             let toast = self.widgets.toast.clone();
+            let live_region = self.widgets.live_region.clone();
             let pending = Rc::clone(&self.pending_attachment);
             let attachment_dir = Rc::clone(&self.attachment_dir);
             let visible_clone = visible.clone();
@@ -853,6 +852,7 @@ impl MainWindow {
                 let app = Rc::clone(&app);
                 let window = window.clone();
                 let toast = toast.clone();
+                let live_region = live_region.clone();
                 let pending = Rc::clone(&pending);
                 let visible_clone = visible_clone.clone();
                 let parent = window.clone();
@@ -861,7 +861,11 @@ impl MainWindow {
                         return;
                     };
                     let Some(dir) = folder.path() else {
-                        toast.add_toast(adw::Toast::new("Couldn't access the selected folder."));
+                        add_announced_toast(
+                            &toast,
+                            &live_region,
+                            adw::Toast::new("Couldn't access the selected folder."),
+                        );
                         return;
                     };
                     *attachment_dir.borrow_mut() = Some(dir.clone());
@@ -869,12 +873,17 @@ impl MainWindow {
                     let mailin = std::sync::Arc::clone(&app.mailin);
                     // Writing the files happens on a background thread: the
                     // loop blocked the whole window while it ran.
-                    toast.add_toast(adw::Toast::new(&format!(
-                        "Saving {}…",
-                        mailin_core::plural(total, "attachment", "attachments")
-                    )));
+                    add_announced_toast(
+                        &toast,
+                        &live_region,
+                        adw::Toast::new(&format!(
+                            "Saving {}…",
+                            mailin_core::plural(total, "attachment", "attachments")
+                        )),
+                    );
                     let attachments = visible_clone.clone();
                     let dir_for_worker = dir.clone();
+                    let live_region = live_region.clone();
                     background::spawn_result(
                         move || {
                             save_attachments_to_dir(
@@ -887,7 +896,11 @@ impl MainWindow {
                         move |result| {
                             let Ok(outcomes) = result else {
                                 tracing::error!("the attachment save worker failed");
-                                toast.add_toast(adw::Toast::new("Could not save the attachments."));
+                                add_announced_toast(
+                                    &toast,
+                                    &live_region,
+                                    adw::Toast::new("Could not save the attachments."),
+                                );
                                 return;
                             };
                             let mut saved = 0usize;
@@ -912,6 +925,7 @@ impl MainWindow {
                                             Rc::clone(&app),
                                             window.clone(),
                                             toast.clone(),
+                                            live_region.clone(),
                                             Rc::clone(&pending),
                                             message_id,
                                             attachment,
@@ -934,7 +948,7 @@ impl MainWindow {
                             if let Some(error) = first_error {
                                 msg.push_str(&format!(" ({error})"));
                             }
-                            toast.add_toast(adw::Toast::new(&msg));
+                            add_announced_toast(&toast, &live_region, adw::Toast::new(&msg));
                         },
                     );
                 });
@@ -1016,12 +1030,14 @@ impl MainWindow {
         let app = Rc::clone(&self.app);
         let window = self.widgets.window.clone().upcast::<gtk::Window>();
         let toast = self.widgets.toast.clone();
+        let live_region = self.widgets.live_region.clone();
         let pending = Rc::clone(&self.pending_attachment);
         save.connect_clicked(move |_| {
             request_save_attachment(
                 Rc::clone(&app),
                 window.clone(),
                 toast.clone(),
+                live_region.clone(),
                 Rc::clone(&pending),
                 message_id,
                 attachment.clone(),
@@ -1161,6 +1177,7 @@ impl MainWindow {
         let app = Rc::clone(&self.app);
         let window = self.widgets.window.clone().upcast::<gtk::Window>();
         let toast = self.widgets.toast.clone();
+        let live_region = self.widgets.live_region.clone();
         let pending_list = Rc::clone(&self.pending_attachment);
 
         // Writes happen on a background thread; only the queueing of still
@@ -1173,6 +1190,7 @@ impl MainWindow {
                 Rc::clone(&app),
                 window.clone(),
                 toast.clone(),
+                live_region.clone(),
                 Rc::clone(&pending_list),
                 message_id,
                 pending.attachment.clone(),
@@ -1225,7 +1243,11 @@ impl MainWindow {
             move |result| {
                 let Ok(outcomes) = result else {
                     tracing::error!("the attachment save worker failed");
-                    toast.add_toast(adw::Toast::new("Could not save the attachments."));
+                    add_announced_toast(
+                        &toast,
+                        &live_region,
+                        adw::Toast::new("Could not save the attachments."),
+                    );
                     return;
                 };
                 let mut saved = 0usize;
@@ -1245,6 +1267,7 @@ impl MainWindow {
                                 Rc::clone(&app),
                                 window.clone(),
                                 toast.clone(),
+                                live_region.clone(),
                                 Rc::clone(&pending_list),
                                 message_id,
                                 attachment,
@@ -1266,7 +1289,7 @@ impl MainWindow {
                     if let Some(error) = first_error {
                         msg.push_str(&format!(" ({error})"));
                     }
-                    toast.add_toast(adw::Toast::new(&msg));
+                    add_announced_toast(&toast, &live_region, adw::Toast::new(&msg));
                 }
             },
         );
@@ -1566,13 +1589,14 @@ impl MainWindow {
             let noun = mailin_core::plural_noun(count, "message", "messages");
             let app = self.app.clone();
             let toast = self.widgets.toast.clone();
+            let live_region = self.widgets.live_region.clone();
             self.confirm_destructive(
                 &format!("Delete {count} {noun} permanently?"),
                 "The selected messages will be deleted from the server and from local storage. This cannot be undone.",
                 "Delete",
                 move || {
                     app.engine.permanently_delete_messages(&ids);
-                    toast.add_toast(adw::Toast::new(mailin_core::plural_noun(
+                    add_announced_toast(&toast, &live_region, adw::Toast::new(mailin_core::plural_noun(
                         count,
                         "Message deleted permanently",
                         "Messages deleted permanently",
