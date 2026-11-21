@@ -550,15 +550,21 @@ impl MainWindow {
 
         // Overflow-menu actions. Always visible (GNOME-style app menu); the
         // search-specific toggles here stay in step with the toolbar via the
-        // `search-all-mail` stateful action.
+        // `search-all-mail` stateful action. View actions form one section;
+        // the app-level items (Preferences / Shortcuts / About) form the final
+        // section, per the GNOME primary-menu pattern (S3).
         let overflow_menu = gio::Menu::new();
-        overflow_menu.append(Some("Search in all mail"), Some("win.search-all-mail"));
-        overflow_menu.append(Some("Search history"), Some("win.search-history"));
-        overflow_menu.append(Some("Synchronize now"), Some("win.sync"));
-        overflow_menu.append(Some("New message"), Some("win.compose"));
-        overflow_menu.append(Some("Preferences"), Some("win.preferences"));
-        overflow_menu.append(Some("Keyboard shortcuts"), Some("win.show-help-overlay"));
-        overflow_menu.append(Some("About Mailin"), Some("win.about"));
+        let view_section = gio::Menu::new();
+        view_section.append(Some("Search in all mail"), Some("win.search-all-mail"));
+        view_section.append(Some("Search history"), Some("win.search-history"));
+        view_section.append(Some("Synchronize now"), Some("win.sync"));
+        view_section.append(Some("New message"), Some("win.compose"));
+        overflow_menu.append_section(None, &view_section);
+        let app_section = gio::Menu::new();
+        app_section.append(Some("Preferences"), Some("win.preferences"));
+        app_section.append(Some("Keyboard shortcuts"), Some("win.show-help-overlay"));
+        app_section.append(Some("About Mailin"), Some("win.about"));
+        overflow_menu.append_section(None, &app_section);
         let overflow_button = gtk::MenuButton::builder()
             .icon_name("view-more-symbolic")
             .tooltip_text("More actions")
@@ -569,12 +575,14 @@ impl MainWindow {
             overflow_button.update_property(&[Property::Label("More actions")]);
         }
 
+        // pack_end stacks right-to-left, so the primary menu is packed first
+        // to sit at the far end of the header bar (S2).
+        header.pack_end(&overflow_button);
         header.pack_end(&sync_button);
         header.pack_end(&sync_status);
         header.pack_end(&history_button);
         header.pack_end(&scope_button);
         header.pack_end(&search);
-        header.pack_end(&overflow_button);
 
         // ---------------------------------------------------------- sidebar
         let account_dropdown = gtk::DropDown::new(
