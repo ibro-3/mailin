@@ -270,6 +270,40 @@ pub fn font_icon(glyph: &str) -> Result<mailin_winui_sys::FontIcon> {
     ))
 }
 
+/// An AppBarButton for a CommandBar: a Fluent icon plus a label that shows in
+/// the overflow menu. Returns it as a `Button` (AppBarButton derives from
+/// Button) so the existing click/automation wiring applies unchanged; the
+/// CommandBar hosts it via ICommandBarElement.
+pub fn app_bar_button(
+    glyph: &str,
+    label: &str,
+    help_text: &str,
+) -> Result<mailin_winui_sys::Button> {
+    let app_bar =
+        mailin_winui_sys::AppBarButton::new().context("could not create an app bar button")?;
+    app_bar.SetLabel(label)?;
+    let icon: mailin_winui_sys::IconElement = font_icon(glyph)?.cast()?;
+    app_bar.SetIcon(&icon)?;
+    AutomationProperties::SetName(&app_bar, label)?;
+    AutomationProperties::SetHelpText(&app_bar, help_text)?;
+    set_tooltip(&app_bar, help_text)?;
+    // AppBarButton's required interface hierarchy includes Button, so the QI
+    // cast succeeds and the caller can wire it like any other button.
+    app_bar
+        .cast::<mailin_winui_sys::Button>()
+        .context("app bar button is not a Button")
+}
+
+/// Update an app bar button's visible label (and accessible name). The button
+/// is held as a `Button`; cast back to AppBarButton to set its Label property
+/// (setting Content would replace the icon).
+pub fn set_app_bar_label(button: &mailin_winui_sys::Button, label: &str) -> Result<()> {
+    let app_bar: mailin_winui_sys::AppBarButton = button.cast()?;
+    app_bar.SetLabel(label)?;
+    AutomationProperties::SetName(button, label)?;
+    Ok(())
+}
+
 /// An icon button with a label beside it. Used for the toolbar, where text
 /// keeps the action discoverable while the glyph speeds up recognition.
 pub fn icon_button(

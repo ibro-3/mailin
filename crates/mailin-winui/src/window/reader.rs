@@ -574,7 +574,7 @@ impl MainWindow {
             ReaderContent::HtmlOnly => {
                 let _ = ui::set_visible(&self.widgets.pgp_panel, false);
                 let _ = ui::set_enabled(&self.widgets.html_button, true);
-                let _ = ui::set_button_label(&self.widgets.html_button, "Show HTML");
+                let _ = ui::set_app_bar_label(&self.widgets.html_button, "Show HTML");
                 let _ = self.widgets.body_text.SetText(
                     "This message only provides an HTML body. Use the HTML button to show it.",
                 );
@@ -589,7 +589,7 @@ impl MainWindow {
             } => {
                 let _ = ui::set_visible(&self.widgets.pgp_panel, false);
                 let _ = ui::set_enabled(&self.widgets.html_button, true);
-                let _ = ui::set_button_label(&self.widgets.html_button, "Show plain text");
+                let _ = ui::set_app_bar_label(&self.widgets.html_button, "Show plain text");
                 self.navigate_reader(document.clone());
                 let _ = ui::set_visible(&self.widgets.body_html, true);
                 // M4-D: report inline images whose `cid:` part is missing.
@@ -686,7 +686,7 @@ impl MainWindow {
         let has_html = html.as_deref().is_some_and(|html| !html.trim().is_empty());
         let want_html = has_html && html_mode;
         let _ = ui::set_enabled(&self.widgets.html_button, has_html);
-        let _ = ui::set_button_label(
+        let _ = ui::set_app_bar_label(
             &self.widgets.html_button,
             if want_html {
                 "Show plain text"

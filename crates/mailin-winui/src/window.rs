@@ -1983,53 +1983,91 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
     let header = ui::stack(Orientation::Vertical, 8.0)?;
     // Two Grid columns keep the state toggles at the right edge; a stretched
     // spacer in a horizontal StackPanel has no effect on the stacking axis.
-    let actions = ui::grid_row(&[(GridUnitType::Star, 1.0), (GridUnitType::Auto, 0.0)])?;
-    let actions_left = ui::stack_sm(Orientation::Horizontal)?;
-    let actions_right = ui::stack_sm(Orientation::Horizontal)?;
-    let html_button = ui::button(
+    // Reader actions live in a CommandBar: primary commands stay visible and
+    // the rest flow into the overflow menu at narrow widths instead of
+    // clipping (9.1). AppBarButton derives from Button, so the existing
+    // click/automation wiring applies unchanged.
+    let actions =
+        mailin_winui_sys::CommandBar::new().context("could not create the reader command bar")?;
+    actions.SetDefaultLabelPosition(mailin_winui_sys::CommandBarDefaultLabelPosition::Collapsed)?;
+    actions.SetIsDynamicOverflowEnabled(true)?;
+    let html_button = ui::app_bar_button(
+        design_tokens::glyph::DRAFTS,
         "Show HTML",
-        Some("Show HTML"),
-        Some("Show the original HTML body"),
+        "Show the original HTML body",
     )?;
-    // Icon-only reader actions: tooltips carry the shortcut, accessible names
-    // carry the meaning. Text labels made this bar overflow narrow panes.
-    let reply_button = ui::icon_only_button(design_tokens::glyph::SENT, "Reply")?;
-    ui::set_help_and_tooltip(&reply_button, "Reply to sender (Ctrl+R)")?;
-    let reply_all_button = ui::icon_only_button(design_tokens::glyph::REPLY_ALL, "Reply all")?;
-    ui::set_help_and_tooltip(&reply_all_button, "Reply to all recipients (Ctrl+Shift+R)")?;
-    let forward_button = ui::icon_only_button(design_tokens::glyph::FORWARD, "Forward")?;
-    ui::set_help_and_tooltip(&forward_button, "Forward message")?;
-    let flag_button = ui::icon_only_button(design_tokens::glyph::STAR, "Star")?;
-    ui::set_help_and_tooltip(&flag_button, "Toggle star")?;
-    let read_button = ui::icon_only_button(design_tokens::glyph::INBOX, "Mark read")?;
-    ui::set_help_and_tooltip(&read_button, "Toggle read status")?;
-    let archive_button = ui::icon_only_button(design_tokens::glyph::ARCHIVE, "Archive")?;
-    ui::set_help_and_tooltip(&archive_button, "Archive message (Ctrl+Shift+E)")?;
-    let trash_button = ui::icon_only_button(design_tokens::glyph::TRASH, "Trash")?;
-    ui::set_help_and_tooltip(&trash_button, "Move to trash (Delete)")?;
-    let junk_button = ui::icon_only_button(design_tokens::glyph::JUNK, "Junk")?;
-    ui::set_help_and_tooltip(&junk_button, "Mark as junk (Ctrl+Shift+J)")?;
-    let outbox_retry_button = ui::button("Retry", Some("Retry"), Some("Retry sending"))?;
-    let outbox_discard_button = ui::button("Discard", Some("Discard"), Some("Discard message"))?;
-    let outbox_edit_button = ui::button("Edit", Some("Edit"), Some("Edit message"))?;
+    let reply_button = ui::app_bar_button(
+        design_tokens::glyph::SENT,
+        "Reply",
+        "Reply to sender (Ctrl+R)",
+    )?;
+    let reply_all_button = ui::app_bar_button(
+        design_tokens::glyph::REPLY_ALL,
+        "Reply all",
+        "Reply to all recipients (Ctrl+Shift+R)",
+    )?;
+    let forward_button =
+        ui::app_bar_button(design_tokens::glyph::FORWARD, "Forward", "Forward message")?;
+    let flag_button = ui::app_bar_button(design_tokens::glyph::STAR, "Star", "Toggle star")?;
+    let read_button = ui::app_bar_button(
+        design_tokens::glyph::INBOX,
+        "Mark read",
+        "Toggle read status",
+    )?;
+    let archive_button = ui::app_bar_button(
+        design_tokens::glyph::ARCHIVE,
+        "Archive",
+        "Archive message (Ctrl+Shift+E)",
+    )?;
+    let trash_button = ui::app_bar_button(
+        design_tokens::glyph::TRASH,
+        "Trash",
+        "Move to trash (Delete)",
+    )?;
+    let junk_button = ui::app_bar_button(
+        design_tokens::glyph::JUNK,
+        "Junk",
+        "Mark as junk (Ctrl+Shift+J)",
+    )?;
+    let outbox_retry_button =
+        ui::app_bar_button(design_tokens::glyph::SYNC, "Retry", "Retry sending")?;
+    let outbox_discard_button =
+        ui::app_bar_button(design_tokens::glyph::TRASH, "Discard", "Discard message")?;
+    let outbox_edit_button =
+        ui::app_bar_button(design_tokens::glyph::COMPOSE, "Edit", "Edit message")?;
     ui::set_visible(&outbox_retry_button, false)?;
     ui::set_visible(&outbox_discard_button, false)?;
     ui::set_visible(&outbox_edit_button, false)?;
-    ui::append(&actions_left, &html_button)?;
-    ui::append(&actions_left, &reply_button)?;
-    ui::append(&actions_left, &reply_all_button)?;
-    ui::append(&actions_left, &forward_button)?;
-    ui::append(&actions_left, &archive_button)?;
-    ui::append(&actions_left, &junk_button)?;
-    ui::append(&actions_left, &trash_button)?;
-    ui::append(&actions_left, &outbox_retry_button)?;
-    ui::append(&actions_left, &outbox_discard_button)?;
-    ui::append(&actions_left, &outbox_edit_button)?;
-    ui::append(&actions_right, &flag_button)?;
-    ui::append(&actions_right, &read_button)?;
-    ui::append(&actions, &actions_left)?;
-    ui::set_column(&actions_right, 1)?;
-    ui::append(&actions, &actions_right)?;
+    // Primary commands: the common respond/organize actions plus the state
+    // toggles. The HTML/plain toggle and outbox actions flow into overflow.
+    {
+        let primary = actions.PrimaryCommands()?;
+        for button in [
+            &reply_button,
+            &reply_all_button,
+            &forward_button,
+            &archive_button,
+            &trash_button,
+            &junk_button,
+            &flag_button,
+            &read_button,
+        ] {
+            let element: mailin_winui_sys::ICommandBarElement = button.cast()?;
+            primary.Append(&element)?;
+        }
+    }
+    {
+        let secondary = actions.SecondaryCommands()?;
+        for button in [
+            &html_button,
+            &outbox_retry_button,
+            &outbox_discard_button,
+            &outbox_edit_button,
+        ] {
+            let element: mailin_winui_sys::ICommandBarElement = button.cast()?;
+            secondary.Append(&element)?;
+        }
+    }
     ui::append(&header, &actions)?;
 
     // Subject is the reader's title (Title 24 semibold); the sender line is
