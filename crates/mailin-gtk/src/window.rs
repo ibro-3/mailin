@@ -1434,6 +1434,21 @@ impl MainWindow {
                     // not only when the list itself has focus (M2).
                     this.exit_selection_mode();
                     glib::Propagation::Stop
+                } else if ctrl
+                    && (keyval == Key::plus || keyval == Key::equal || keyval == Key::KP_Add)
+                {
+                    // Reader text zoom (R3): Ctrl+Plus / Ctrl+Minus / Ctrl+0.
+                    let view = this.html_view();
+                    crate::html::step_zoom(&view, 0.1);
+                    glib::Propagation::Stop
+                } else if ctrl && (keyval == Key::minus || keyval == Key::KP_Subtract) {
+                    let view = this.html_view();
+                    crate::html::step_zoom(&view, -0.1);
+                    glib::Propagation::Stop
+                } else if ctrl && (keyval == Key::_0 || keyval == Key::KP_0) {
+                    let view = this.html_view();
+                    crate::html::reset_zoom(&view);
+                    glib::Propagation::Stop
                 } else {
                     glib::Propagation::Proceed
                 }

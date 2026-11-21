@@ -53,6 +53,19 @@ pub fn follow_text_scaling(view: &webkit6::WebView) {
     });
 }
 
+/// Step the reader text zoom by `delta` (e.g. +0.1 / -0.1), clamped to a
+/// readable range (R3). Independent of the GNOME text-scaling factor: this is
+/// the user's per-session Ctrl+Plus/Minus zoom.
+pub fn step_zoom(view: &webkit6::WebView, delta: f64) {
+    let next = (view.zoom_level() + delta).clamp(0.5, 3.0);
+    view.set_zoom_level(next);
+}
+
+/// Reset the reader text zoom to 100%.
+pub fn reset_zoom(view: &webkit6::WebView) {
+    view.set_zoom_level(1.0);
+}
+
 /// Create a WebView locked down for email rendering.
 ///
 /// Links are handed to the desktop instead of navigating the reader.

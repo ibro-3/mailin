@@ -98,6 +98,9 @@ pub(super) const SHORTCUT_ENTRIES: &[ShortcutEntry] = &[
     ShortcutEntry::native("F1", "Show this help"),
     ShortcutEntry::native("<Control>slash", "Show this help (alternate)"),
     ShortcutEntry::native("<Control>question", "Show this help (alternate)"),
+    ShortcutEntry::native("<Control>plus", "Zoom the message text in"),
+    ShortcutEntry::native("<Control>minus", "Zoom the message text out"),
+    ShortcutEntry::native("<Control>0", "Reset the message text zoom"),
 ];
 
 /// One row of [`SHORTCUT_ENTRIES`].
