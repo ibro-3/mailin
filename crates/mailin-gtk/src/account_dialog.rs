@@ -661,10 +661,10 @@ pub fn present(
             let on_account = page == "account";
             back.set_visible(!on_account);
             next.set_visible(on_account);
-            if mode == AccountDialogMode::Add {
-                test.set_visible(!on_account);
-                save.set_visible(!on_account);
-            }
+            // Test/Save belong to the server step in both modes; showing them
+            // on the account step cluttered Edit mode (W1).
+            test.set_visible(!on_account);
+            save.set_visible(!on_account);
             let primary_cancel = mode == AccountDialogMode::Add && on_account;
             header_cancel.set_visible(primary_cancel);
             cancel.set_visible(!primary_cancel);
