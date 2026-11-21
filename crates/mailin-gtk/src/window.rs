@@ -2637,9 +2637,9 @@ use attachments::{request_save_attachment, save_attachment_to_dir, save_attachme
 mod rows;
 use rows::SHORTCUT_ENTRIES;
 use rows::{
-    attach_quick_actions, build_shortcuts_window, clear_box, clear_list, failure_body, folder_row,
-    icon_button, loading_body, message_row, notice_body, notice_with_action_body, outbox_entry_row,
-    signature_label, skeleton_body, text_body,
+    attach_message_context_menu, attach_quick_actions, build_shortcuts_window, clear_box,
+    clear_list, failure_body, folder_row, icon_button, loading_body, message_row, notice_body,
+    notice_with_action_body, outbox_entry_row, signature_label, skeleton_body, text_body,
 };
 pub(crate) use rows::{folder_title, role_icon};
 

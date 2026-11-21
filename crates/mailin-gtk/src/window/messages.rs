@@ -331,6 +331,7 @@ impl MainWindow {
                     message.folder_id,
                 );
             }
+            attach_message_context_menu(&row, message, message.folder_id);
             // Drag source carrying the message id so it can be dropped onto a
             // folder row to move it.
             let drag_source = gtk::DragSource::new();
@@ -408,6 +409,7 @@ impl MainWindow {
                     message.folder_id,
                 );
             }
+            attach_message_context_menu(&row, message, message.folder_id);
             let drag_source = gtk::DragSource::new();
             drag_source.set_actions(gdk::DragAction::MOVE);
             let payload = message.id.to_string();

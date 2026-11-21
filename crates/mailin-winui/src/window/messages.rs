@@ -304,6 +304,7 @@ impl MainWindow {
                 }) {
                     self.message_events.keep(revoker);
                 }
+                self.attach_message_context_menu(&button, message);
                 if let Ok(toggle) = checkbox.cast::<IToggleButton>() {
                     if let Ok(revoker) = toggle.Checked({
                         let this = Rc::clone(self);
@@ -505,6 +506,7 @@ impl MainWindow {
                 }) {
                     self.message_events.keep(revoker);
                 }
+                self.attach_message_context_menu(&button, message);
                 if let Ok(toggle) = checkbox.cast::<IToggleButton>() {
                     if let Ok(revoker) = toggle.Checked({
                         let this = Rc::clone(self);
@@ -708,6 +710,117 @@ impl MainWindow {
             ui::select_index(&self.widgets.search_history, 0);
             self.programmatic.store(false, Ordering::Relaxed);
             self.refresh_messages();
+        }
+    }
+
+    /// Right-click / Shift+F10 context menu for a message row (M1). The quick
+    /// actions are hover-only; this gives the same per-message actions a
+    /// pointer- and keyboard-reachable surface. `ContextFlyout` supplies the
+    /// right-click and Menu-key triggers; actions reuse `run_quick_action`.
+    pub(super) fn attach_message_context_menu(
+        self: &Rc<Self>,
+        button: &Button,
+        message: &MessageHeader,
+    ) {
+        let Ok(flyout) = MenuFlyout::new() else {
+            return;
+        };
+        let id = message.id;
+        let seen = message.is_seen();
+        let flagged = message.is_flagged();
+
+        // (label, handler) pairs; each becomes a MenuFlyoutItem. Handlers hold
+        // a strong Rc so the window outlives the flyout (message_events keeps
+        // the subscriptions alive for the window's lifetime).
+        type ContextItem = (&'static str, Box<dyn Fn()>);
+        let mut items: Vec<ContextItem> = Vec::new();
+        let this = Rc::clone(self);
+        let reply_msg = message.clone();
+        items.push((
+            "Reply",
+            Box::new(move || {
+                this.open_message(reply_msg.clone());
+                this.compose_reply(false);
+            }),
+        ));
+        let this = Rc::clone(self);
+        let reply_all_msg = message.clone();
+        items.push((
+            "Reply all",
+            Box::new(move || {
+                this.open_message(reply_all_msg.clone());
+                this.compose_reply(true);
+            }),
+        ));
+        let this = Rc::clone(self);
+        let forward_msg = message.clone();
+        items.push((
+            "Forward",
+            Box::new(move || {
+                this.open_message(forward_msg.clone());
+                this.compose_forward();
+            }),
+        ));
+        for (label, action) in [
+            ("Archive", mailin_core::config::QuickAction::Archive),
+            ("Mark as junk", mailin_core::config::QuickAction::Junk),
+            (
+                if seen {
+                    "Mark as unread"
+                } else {
+                    "Mark as read"
+                },
+                if seen {
+                    mailin_core::config::QuickAction::MarkUnread
+                } else {
+                    mailin_core::config::QuickAction::MarkRead
+                },
+            ),
+            (
+                if flagged { "Remove star" } else { "Star" },
+                if flagged {
+                    mailin_core::config::QuickAction::Unflag
+                } else {
+                    mailin_core::config::QuickAction::Flag
+                },
+            ),
+            ("Delete", mailin_core::config::QuickAction::Delete),
+        ] {
+            let this = Rc::clone(self);
+            items.push((
+                label,
+                Box::new(move || {
+                    this.run_quick_action(action, id);
+                }),
+            ));
+        }
+        let this = Rc::clone(self);
+        let move_msg = message.clone();
+        items.push((
+            "Move to folder…",
+            Box::new(move || {
+                this.open_message(move_msg.clone());
+                this.move_ids(vec![id]);
+            }),
+        ));
+
+        for (label, handler) in items {
+            let Ok(item) = MenuFlyoutItem::new() else {
+                continue;
+            };
+            let _ = item.SetText(label);
+            if let Ok(revoker) = item.Click(move |_, _| handler()) {
+                self.message_events.keep(revoker);
+            }
+            if let Ok(base) = item.cast::<mailin_winui_sys::MenuFlyoutItemBase>() {
+                let _ = flyout.Items().and_then(|items| items.Append(&base));
+            }
+        }
+
+        if let Ok(element) = button.cast::<mailin_winui_sys::UIElement>()
+            && let Ok(base) = flyout.cast::<mailin_winui_sys::FlyoutBase>()
+        {
+            let _ = element.SetContextFlyout(&base);
         }
     }
 }

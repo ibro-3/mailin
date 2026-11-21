@@ -718,6 +718,146 @@ pub(super) fn attach_quick_actions(
     row.add_controller(motion);
 }
 
+/// Right-click / long-press / Menu-key context menu for a message row (M1).
+///
+/// The quick actions are pointer-only (hover/swipe); this gives the same
+/// per-message actions a keyboard- and touch-reachable surface, mirroring the
+/// folder rows' menu. Actions dispatch through `run_quick_action` so they respect
+/// the source folder's role; Reply/Forward open the message first.
+pub(super) fn attach_message_context_menu(
+    row: &gtk::ListBoxRow,
+    message: &MessageHeader,
+    source_folder: FolderId,
+) {
+    let message_id = message.id;
+    let seen = message.is_seen();
+    let flagged = message.is_flagged();
+
+    let menu = gio::Menu::new();
+
+    let respond = gio::Menu::new();
+    respond.append(Some("Reply"), Some("ctx.reply"));
+    respond.append(Some("Reply all"), Some("ctx.reply-all"));
+    respond.append(Some("Forward"), Some("ctx.forward"));
+    menu.append_section(None, &respond);
+
+    let organize = gio::Menu::new();
+    organize.append(Some("Archive"), Some("ctx.archive"));
+    organize.append(Some("Move to folder…"), Some("ctx.move"));
+    organize.append(Some("Mark as junk"), Some("ctx.junk"));
+    menu.append_section(None, &organize);
+
+    let state = gio::Menu::new();
+    if seen {
+        state.append(Some("Mark as unread"), Some("ctx.unread"));
+    } else {
+        state.append(Some("Mark as read"), Some("ctx.read"));
+    }
+    if flagged {
+        state.append(Some("Remove star"), Some("ctx.unflag"));
+    } else {
+        state.append(Some("Star"), Some("ctx.flag"));
+    }
+    menu.append_section(None, &state);
+
+    let destructive = gio::Menu::new();
+    destructive.append(Some("Delete"), Some("ctx.delete"));
+    menu.append_section(None, &destructive);
+
+    let group = gio::SimpleActionGroup::new();
+    // Per-message quick actions reuse the quick-action dispatch (role checks,
+    // undo toasts, permanent-delete confirmation).
+    for (name, action) in [
+        ("archive", mailin_core::config::QuickAction::Archive),
+        ("junk", mailin_core::config::QuickAction::Junk),
+        ("delete", mailin_core::config::QuickAction::Delete),
+        ("read", mailin_core::config::QuickAction::MarkRead),
+        ("unread", mailin_core::config::QuickAction::MarkUnread),
+        ("flag", mailin_core::config::QuickAction::Flag),
+        ("unflag", mailin_core::config::QuickAction::Unflag),
+    ] {
+        let simple = gio::SimpleAction::new(name, None);
+        simple.connect_activate(move |_, _| {
+            if let Some(this) = live_window() {
+                this.run_quick_action(action, message_id, source_folder);
+            }
+        });
+        group.add_action(&simple);
+    }
+    // Reply / Reply all / Forward act on the open message, so open this one first.
+    for (name, all) in [("reply", false), ("reply-all", true)] {
+        let simple = gio::SimpleAction::new(name, None);
+        let message = message.clone();
+        simple.connect_activate(move |_, _| {
+            if let Some(this) = live_window() {
+                this.open_message(&message);
+                MainWindow::compose_reply(&this, all);
+            }
+        });
+        group.add_action(&simple);
+    }
+    let forward = gio::SimpleAction::new("forward", None);
+    let message_for_forward = message.clone();
+    forward.connect_activate(move |_, _| {
+        if let Some(this) = live_window() {
+            this.open_message(&message_for_forward);
+            MainWindow::compose_forward(&this);
+        }
+    });
+    group.add_action(&forward);
+    // Move uses the folder picker for this message.
+    let move_action = gio::SimpleAction::new("move", None);
+    let message_for_move = message.clone();
+    move_action.connect_activate(move |_, _| {
+        if let Some(this) = live_window() {
+            this.open_message(&message_for_move);
+            MainWindow::move_selected(&this);
+        }
+    });
+    group.add_action(&move_action);
+    row.insert_action_group("ctx", Some(&group));
+
+    let popover = gtk::PopoverMenu::from_model(Some(&menu));
+    popover.set_has_arrow(true);
+    popover.set_parent(row);
+
+    // Right-click.
+    let gesture = gtk::GestureClick::new();
+    gesture.set_button(0);
+    let popover_for_gesture = popover.clone();
+    gesture.connect_pressed(move |gesture, n_press, _x, _y| {
+        if n_press == 1 && gesture.current_button() == gdk::BUTTON_SECONDARY {
+            popover_for_gesture.set_pointing_to(None::<&gdk::Rectangle>);
+            popover_for_gesture.present();
+        }
+    });
+    row.add_controller(gesture);
+
+    // Long-press (touch).
+    let long_press = gtk::GestureLongPress::new();
+    let popover_for_long_press = popover.clone();
+    long_press.connect_pressed(move |_, _, _| {
+        popover_for_long_press.set_pointing_to(None::<&gdk::Rectangle>);
+        popover_for_long_press.present();
+    });
+    row.add_controller(long_press);
+
+    // Menu key / Shift+F10 (keyboard).
+    let key = gtk::EventControllerKey::new();
+    let popover_for_key = popover.clone();
+    key.connect_key_pressed(move |_, keyval, _, state| {
+        if keyval == gtk::gdk::Key::Menu
+            || (keyval == gtk::gdk::Key::F10 && state.contains(gtk::gdk::ModifierType::SHIFT_MASK))
+        {
+            popover_for_key.present();
+            glib::Propagation::Stop
+        } else {
+            glib::Propagation::Proceed
+        }
+    });
+    row.add_controller(key);
+}
+
 pub(super) fn outbox_entry_row(entry: &OutboxEntry, _now: i64) -> gtk::ListBoxRow {
     let row = gtk::ListBoxRow::new();
     let outer = gtk::Box::new(gtk::Orientation::Horizontal, 10);
