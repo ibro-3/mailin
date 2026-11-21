@@ -300,6 +300,9 @@ pub struct MainWindow {
     reader_ready: std::cell::Cell<bool>,
     reader_failed: std::cell::Cell<bool>,
     pending_reader_document: std::cell::RefCell<Option<String>>,
+    /// Reader text zoom (1.0 = 100%). Applied via CSS zoom on the HTML body so
+    /// it works without the WebView2 controller interface (4.5).
+    reader_zoom: std::cell::Cell<f64>,
     /// Bumped on every `render_body`; guards stale reader-worker results.
     reader_generation: std::cell::Cell<u64>,
     /// Message-list fetch coalescing: a sync storm must not start a thread
@@ -2444,6 +2447,7 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
         reader_ready: std::cell::Cell::new(false),
         reader_failed: std::cell::Cell::new(false),
         pending_reader_document: std::cell::RefCell::new(None),
+        reader_zoom: std::cell::Cell::new(1.0),
         reader_generation: std::cell::Cell::new(0),
         messages_inflight: std::cell::Cell::new(false),
         messages_pending: std::cell::Cell::new(false),
@@ -3020,6 +3024,47 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
                 }
             }
         })?);
+    // Reader text zoom: Ctrl+Plus / Ctrl+Minus step, Ctrl+0 resets (4.5).
+    // VirtualKey is a newtype over i32: 187 = OEM plus, 189 = OEM minus.
+    this.events.keep(add_accelerator(
+        &root,
+        VirtualKey(187),
+        Some(VirtualKeyModifiers::Control),
+        {
+            let this = Rc::downgrade(&this);
+            move || {
+                if let Some(this) = this.upgrade() {
+                    this.step_reader_zoom(0.1);
+                }
+            }
+        },
+    )?);
+    this.events.keep(add_accelerator(
+        &root,
+        VirtualKey(189),
+        Some(VirtualKeyModifiers::Control),
+        {
+            let this = Rc::downgrade(&this);
+            move || {
+                if let Some(this) = this.upgrade() {
+                    this.step_reader_zoom(-0.1);
+                }
+            }
+        },
+    )?);
+    this.events.keep(add_accelerator(
+        &root,
+        VirtualKey::Number0,
+        Some(VirtualKeyModifiers::Control),
+        {
+            let this = Rc::downgrade(&this);
+            move || {
+                if let Some(this) = this.upgrade() {
+                    this.reset_reader_zoom();
+                }
+            }
+        },
+    )?);
     // Ctrl+Shift+N creates a new folder. (Ctrl+, opens Preferences above;
     // VirtualKey is a newtype over i32, so OEM punctuation keys are usable.)
     this.events.keep(add_accelerator(
@@ -3139,6 +3184,17 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
             },
         )
         .context("could not initialize the reader web view")?;
+    }
+    // Re-apply the text zoom after every navigation: NavigateToString replaces
+    // the document, so the injected zoom style must be re-added (4.5).
+    {
+        let this_for_zoom = Rc::downgrade(&this);
+        let zoom_revoker = this.widgets.body_html.NavigationCompleted(move |_, _| {
+            if let Some(this) = this_for_zoom.upgrade() {
+                this.apply_reader_zoom();
+            }
+        })?;
+        this.events.keep(zoom_revoker);
     }
     Ok(window)
 }

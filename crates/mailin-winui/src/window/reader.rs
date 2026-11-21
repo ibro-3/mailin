@@ -465,6 +465,35 @@ impl MainWindow {
         }
     }
 
+    /// Apply the current text zoom to the HTML body via CSS zoom (4.5). The
+    /// WebView2 controller's ZoomFactor is not projected, so zoom is injected
+    /// as a style; it survives navigation because it is re-applied on every
+    /// NavigationCompleted.
+    pub(super) fn apply_reader_zoom(&self) {
+        let zoom = self.reader_zoom.get();
+        let script = format!(
+            "(function() {{ var s = document.getElementById('mailin-zoom'); \
+             if (!s) {{ s = document.createElement('style'); s.id = 'mailin-zoom'; \
+             document.head.appendChild(s); }} \
+             s.textContent = 'html {{ zoom: {zoom:.2}; }}'; }})();"
+        );
+        let _ = self.widgets.body_html.ExecuteScriptAsync(&script);
+    }
+
+    /// Step the reader text zoom by `delta` (e.g. +0.1 / -0.1), clamped to a
+    /// readable range, and re-apply it.
+    pub(super) fn step_reader_zoom(&self, delta: f64) {
+        let next = (self.reader_zoom.get() + delta).clamp(0.5, 3.0);
+        self.reader_zoom.set(next);
+        self.apply_reader_zoom();
+    }
+
+    /// Reset the reader text zoom to 100%.
+    pub(super) fn reset_reader_zoom(&self) {
+        self.reader_zoom.set(1.0);
+        self.apply_reader_zoom();
+    }
+
     pub(super) fn render_body(self: &Rc<Self>, message_id: MessageId) {
         let html_mode = self.html_mode.load(Ordering::Relaxed);
         // A new message replaces the reader content: the previous search

@@ -564,6 +564,14 @@ const SHORTCUT_HELP: &[ShortcutHelpEntry] = &[
         description: "Find in message",
     },
     ShortcutHelpEntry {
+        keys: "Ctrl+Plus / Ctrl+Minus",
+        description: "Zoom the message text in / out",
+    },
+    ShortcutHelpEntry {
+        keys: "Ctrl+0",
+        description: "Reset the message text zoom",
+    },
+    ShortcutHelpEntry {
         keys: "F5",
         description: "Synchronize",
     },
