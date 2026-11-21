@@ -26,6 +26,21 @@ pub fn parse_hex(hex: &str) -> Option<(f64, f64, f64)> {
     Some((r, g, b))
 }
 
+/// Parse `#RRGGBB` into an opaque WinUI Color (for title-bar caption buttons).
+#[cfg(windows)]
+pub fn color_from_hex(hex: &str) -> Option<mailin_winui_sys::Color> {
+    let h = hex.trim_start_matches('#');
+    if h.len() != 6 {
+        return None;
+    }
+    Some(mailin_winui_sys::Color {
+        a: 255,
+        r: u8::from_str_radix(&h[0..2], 16).ok()?,
+        g: u8::from_str_radix(&h[2..4], 16).ok()?,
+        b: u8::from_str_radix(&h[4..6], 16).ok()?,
+    })
+}
+
 fn to_linear(c: f64) -> f64 {
     if c <= 0.03928 {
         c / 12.92
@@ -59,6 +74,10 @@ pub struct Colors {
     pub error: &'static str,
     pub info: &'static str,
     pub on_accent: &'static str,
+    /// Window/chrome background and primary text, used to theme the custom
+    /// title bar's caption buttons so they match the app surface.
+    pub background: &'static str,
+    pub text: &'static str,
 }
 
 impl Colors {
@@ -74,6 +93,8 @@ impl Colors {
             error: "#C42B1C",
             info: "#0067C0",
             on_accent: "#FFFFFF",
+            background: "#F3F3F3",
+            text: "#1C1C1C",
         }
     }
 
@@ -88,6 +109,8 @@ impl Colors {
             error: "#FF99A4",
             info: "#4CC2FF",
             on_accent: "#000000",
+            background: "#202020",
+            text: "#EEEEEE",
         }
     }
 
@@ -102,6 +125,8 @@ impl Colors {
             error: "#FF0000",
             info: "#1AEBFF",
             on_accent: "#000000",
+            background: "#000000",
+            text: "#FFFFFF",
         }
     }
 }
@@ -434,6 +459,9 @@ fn system_theme_is_dark() -> Option<bool> {
 #[cfg(windows)]
 pub fn refresh_theme() {
     apply_theme(current_mode());
+    // Custom title bars capture their caption colors at creation; re-paint them
+    // so they follow the new palette too.
+    crate::platform::retheme_title_bars();
 }
 
 /// Watch the system high-contrast setting for the life of the process.

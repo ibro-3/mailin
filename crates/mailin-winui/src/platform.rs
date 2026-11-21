@@ -52,6 +52,85 @@ pub fn apply_window_icon(window: &mailin_winui_sys::Window) {
     }
 }
 
+/// Extend the window content into the title bar and theme the caption buttons
+/// to match the app surface (1.2 / 1.3). `drag_region` becomes the draggable
+/// title bar; the system caption buttons (minimize/maximize/close) are drawn
+/// over its right edge. Returns the right inset to reserve so toolbar controls
+/// never sit under the caption buttons, or `None` when the title bar could not
+/// be customized (the caller then keeps the default chrome).
+pub fn apply_custom_title_bar(
+    window: &mailin_winui_sys::Window,
+    drag_region: &mailin_winui_sys::UIElement,
+) -> Option<i32> {
+    use windows_core::Interface as _;
+    let app_window = window
+        .cast::<mailin_winui_sys::IWindow2>()
+        .ok()
+        .and_then(|window| window.AppWindow().ok())?;
+    let title_bar = app_window.TitleBar().ok()?;
+
+    theme_title_bar(&title_bar);
+
+    let _ = title_bar.SetExtendsContentIntoTitleBar(true);
+    let _ = window.SetTitleBar(drag_region);
+
+    // Reserve the caption-button width on the right of the drag region.
+    title_bar.RightInset().ok()
+}
+
+/// Paint a title bar's caption buttons from the active palette. Called when the
+/// title bar is created and again whenever the theme changes, so the buttons
+/// stay readable in light, dark and high contrast.
+pub fn theme_title_bar(title_bar: &mailin_winui_sys::AppWindowTitleBar) {
+    let colors = crate::design_tokens::tokens().colors;
+    let bg = crate::design_tokens::color_from_hex(colors.background);
+    let fg = crate::design_tokens::color_from_hex(colors.text);
+    let _ = title_bar.SetBackgroundColor(bg);
+    let _ = title_bar.SetForegroundColor(fg);
+    let _ = title_bar.SetButtonBackgroundColor(bg);
+    let _ = title_bar.SetButtonForegroundColor(fg);
+    let _ = title_bar.SetButtonInactiveBackgroundColor(bg);
+    let _ = title_bar.SetButtonInactiveForegroundColor(fg);
+    // Hover/pressed use the accent so the buttons give feedback.
+    let accent = crate::design_tokens::color_from_hex(colors.accent);
+    let on_accent = crate::design_tokens::color_from_hex(colors.on_accent);
+    let _ = title_bar.SetButtonHoverBackgroundColor(accent);
+    let _ = title_bar.SetButtonHoverForegroundColor(on_accent);
+    let _ = title_bar.SetButtonPressedBackgroundColor(accent);
+    let _ = title_bar.SetButtonPressedForegroundColor(on_accent);
+}
+
+/// Customized title bars, re-painted whenever the theme changes. The main
+/// window lives for the process; secondary windows are removed on close via
+/// `untrack_title_bar` keyed by their `ui::keep_alive` id.
+static TITLE_BARS: std::sync::Mutex<Vec<(u64, mailin_winui_sys::AppWindowTitleBar)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Register a customized title bar for re-theming (id 0 = the main window,
+/// which lives for the process).
+pub fn track_title_bar(id: u64, title_bar: mailin_winui_sys::AppWindowTitleBar) {
+    if let Ok(mut bars) = TITLE_BARS.lock() {
+        bars.retain(|(key, _)| *key != id);
+        bars.push((id, title_bar));
+    }
+}
+
+/// Drop a closed window's title bar from the re-theming registry.
+pub fn untrack_title_bar(id: u64) {
+    if let Ok(mut bars) = TITLE_BARS.lock() {
+        bars.retain(|(key, _)| *key != id);
+    }
+}
+
+/// Re-paint every registered title bar from the active palette.
+pub fn retheme_title_bars() {
+    if let Ok(bars) = TITLE_BARS.lock() {
+        for (_, bar) in bars.iter() {
+            theme_title_bar(bar);
+        }
+    }
+}
+
 /// Show the common open dialog. Returns an empty list when the user cancels.
 pub fn pick_files(title: &str) -> Vec<PathBuf> {
     let mut buffer = vec![0u16; 65_536];

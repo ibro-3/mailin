@@ -54,6 +54,7 @@ pub fn release(id: u64) {
         windows.retain(|(key, _)| *key != id);
     }
     design_tokens::untrack_theme_root(id);
+    crate::platform::untrack_title_bar(id);
 }
 
 /// Keep a modal dialog and its event subscriptions alive until the host

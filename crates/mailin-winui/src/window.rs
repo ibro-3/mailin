@@ -2164,6 +2164,32 @@ pub fn create(state: &Arc<AppState>) -> Result<Window> {
     window.SetContent(&root)?;
     crate::platform::apply_window_icon(&window);
 
+    // Custom title bar: the toolbar doubles as the draggable title region and
+    // the caption buttons are themed to the app surface (1.2 / 1.3). Reserve
+    // their width on the toolbar's right so the app menu never sits under them.
+    {
+        let toolbar_element: mailin_winui_sys::UIElement = toolbar.cast()?;
+        if let Some(inset) = crate::platform::apply_custom_title_bar(&window, &toolbar_element) {
+            let toolbar_element: mailin_winui_sys::FrameworkElement = toolbar.cast()?;
+            let current = toolbar_element.Margin().unwrap_or_default();
+            let _ = toolbar_element.SetMargin(mailin_winui_sys::Thickness {
+                left: current.left,
+                top: current.top,
+                right: current.right + inset as f64,
+                bottom: current.bottom,
+            });
+            // Register for re-theming (id 0: the main window lives for the
+            // process).
+            if let Ok(app_window) = window
+                .cast::<mailin_winui_sys::IWindow2>()
+                .and_then(|window| window.AppWindow())
+                && let Ok(title_bar) = app_window.TitleBar()
+            {
+                crate::platform::track_title_bar(0, title_bar);
+            }
+        }
+    }
+
     // Responsive layout handler.
     //
     // The size handler, the hamburger and MainWindow share the responsive
