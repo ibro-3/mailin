@@ -1440,6 +1440,7 @@ impl MainWindow {
     pub(super) fn toggle_selection_mode(&self) {
         let mode = !self.selection_mode.get();
         self.selection_mode.set(mode);
+        self.widgets.select_button.set_active(mode);
         if !mode {
             self.widgets.message_list.unselect_all();
         }
@@ -1448,6 +1449,7 @@ impl MainWindow {
 
     pub(super) fn exit_selection_mode(&self) {
         self.selection_mode.set(false);
+        self.widgets.select_button.set_active(false);
         self.widgets.message_list.unselect_all();
         self.update_bulk_bar();
     }
@@ -1516,12 +1518,9 @@ impl MainWindow {
     }
 
     pub(super) fn delete_selected(&self, permanent: bool) {
-        // Bare Delete is scoped away from text entry: avoid trashing mail
-        // while the user is typing in search (M3a-3). Button/menu activation
-        // remains intentional even if focus moved.
-        if !permanent && self.widgets.search.has_focus() {
-            return;
-        }
+        // Bare Delete is handled by the message list's key controller, so it
+        // only fires while the list is active (M3); this method is reached
+        // from there, the toolbar button and the menu, all intentional.
         let ids = self.selected_message_ids();
         if ids.is_empty() {
             self.toast("Select a message first");

@@ -104,9 +104,11 @@ struct Widgets {
     trash_button: gtk::Button,
     message_menu_button: gtk::MenuButton,
     /// Enter/leave multi-select mode from the header bar.
-    select_button: gtk::Button,
+    select_button: gtk::ToggleButton,
     bulk_bar: gtk::Revealer,
     bulk_count: gtk::Label,
+    bulk_select_all: gtk::Button,
+    bulk_select_none: gtk::Button,
     bulk_read: gtk::Button,
     bulk_unread: gtk::Button,
     bulk_flag: gtk::Button,
@@ -481,7 +483,13 @@ impl MainWindow {
         }
         header.pack_start(&sidebar_toggle);
 
-        let select_button = icon_button("edit-select-all-symbolic", "Select messages");
+        let select_button = gtk::ToggleButton::builder()
+            .icon_name("edit-select-all-symbolic")
+            .tooltip_text("Select messages")
+            .build();
+        select_button.add_css_class("flat");
+        select_button.set_size_request(32, 32);
+        select_button.update_property(&[Property::Label("Select messages")]);
         header.pack_start(&select_button);
 
         // The folder toggle above is the only sidebar control. AdwOverlaySplitView
@@ -686,6 +694,12 @@ impl MainWindow {
         // Bulk action bar: revealed while rows are selected in the list.
         let bulk_count = gtk::Label::new(Some("0 selected"));
         bulk_count.add_css_class("dim-label");
+        let bulk_select_all = gtk::Button::with_label("Select all");
+        bulk_select_all.add_css_class("flat");
+        bulk_select_all.set_tooltip_text(Some("Select every message in the list (Ctrl+A)"));
+        let bulk_select_none = gtk::Button::with_label("Select none");
+        bulk_select_none.add_css_class("flat");
+        bulk_select_none.set_tooltip_text(Some("Clear the selection"));
         let bulk_read = icon_button("mail-mark-read-symbolic", "Mark selected as read");
         let bulk_unread = icon_button("mail-mark-unread-symbolic", "Mark selected as unread");
         let bulk_flag = icon_button("starred-symbolic", "Star selected");
@@ -700,6 +714,8 @@ impl MainWindow {
         bulk_row.set_margin_start(14);
         bulk_row.set_margin_end(8);
         bulk_row.append(&bulk_count);
+        bulk_row.append(&bulk_select_all);
+        bulk_row.append(&bulk_select_none);
         let bulk_spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         bulk_spacer.set_hexpand(true);
         bulk_row.append(&bulk_spacer);
@@ -1107,6 +1123,8 @@ impl MainWindow {
                 select_button,
                 bulk_bar,
                 bulk_count,
+                bulk_select_all,
+                bulk_select_none,
                 bulk_read,
                 bulk_unread,
                 bulk_flag,
@@ -1374,12 +1392,18 @@ impl MainWindow {
         let key_controller = gtk::EventControllerKey::new();
         key_controller.connect_key_pressed({
             let shortcuts = shortcuts.clone();
+            let this = Rc::clone(this);
             move |_, keyval, _, state| {
                 let ctrl = state.contains(ModifierType::CONTROL_MASK);
                 if keyval == Key::F1 || (ctrl && (keyval == Key::question || keyval == Key::slash))
                 {
                     shortcuts.set_visible(true);
                     shortcuts.present();
+                    glib::Propagation::Stop
+                } else if keyval == Key::Escape && this.selection_mode.get() {
+                    // Escape leaves multi-select from anywhere in the window,
+                    // not only when the list itself has focus (M2).
+                    this.exit_selection_mode();
                     glib::Propagation::Stop
                 } else {
                     glib::Propagation::Proceed
@@ -1682,9 +1706,30 @@ impl MainWindow {
             let this = Rc::clone(this);
             move |_| this.exit_selection_mode()
         });
+        this.widgets.bulk_select_all.connect_clicked({
+            let this = Rc::clone(this);
+            move |_| {
+                this.widgets.message_list.select_all();
+                this.update_bulk_bar();
+            }
+        });
+        this.widgets.bulk_select_none.connect_clicked({
+            let this = Rc::clone(this);
+            move |_| {
+                this.widgets.message_list.unselect_all();
+                this.update_bulk_bar();
+            }
+        });
         this.widgets.select_button.connect_clicked({
             let this = Rc::clone(this);
-            move |_| this.toggle_selection_mode()
+            move |button| {
+                // Drive the mode from the toggle's pressed state so the button
+                // and the mode never disagree (M2).
+                let active = button.is_active();
+                if active != this.selection_mode.get() {
+                    this.toggle_selection_mode();
+                }
+            }
         });
 
         // The message menu is rebuilt whenever the view switches between
@@ -1847,6 +1892,11 @@ impl MainWindow {
             move |_, keyval, _, state| {
                 if keyval == Key::Escape {
                     this.exit_selection_mode();
+                    glib::Propagation::Stop
+                } else if keyval == Key::Delete && !state.contains(ModifierType::CONTROL_MASK) {
+                    // Bare Delete trashes the selection only while the list is
+                    // active (M3); the shortcut overlay documents this scope.
+                    this.delete_selected(false);
                     glib::Propagation::Stop
                 } else if keyval == Key::space && !state.contains(ModifierType::CONTROL_MASK) {
                     if let Some(row) = list_box.selected_row() {
@@ -2608,7 +2658,8 @@ impl MainWindow {
                     .version(env!("CARGO_PKG_VERSION"))
                     .developer_name("Mailin contributors")
                     .developers(["Mailin contributors"])
-                    .license_type(gtk::License::MitX11)
+                    .license_type(gtk::License::Custom)
+                    .license("Licensed under either the MIT license or the Apache License, Version 2.0, at your option. See LICENSE-MIT and LICENSE-APACHE in the source repository.")
                     .comments("Native desktop email client for IMAP and SMTP. Keeps a local SQLite cache for offline reading and stores passwords in the system keyring.")
                     .copyright("© 2026 Mailin contributors")
                     .website("https://github.com/ibro-3/mailin")

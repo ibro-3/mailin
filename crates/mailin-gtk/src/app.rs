@@ -121,21 +121,9 @@ pub fn run() -> glib::ExitCode {
         }
     });
 
-    // Handle mailto: URI activation (e.g., from browser links)
-    application.connect_open({
-        let application = application.clone();
-        move |_application, files, _hint| {
-            application.activate();
-            for file in files {
-                let uri = file.uri();
-                if let Some(draft) = parse_mailto_uri(&uri) {
-                    crate::window::set_mailto_draft(draft);
-                    crate::window::handle_mailto_draft();
-                    return;
-                }
-            }
-        }
-    });
+    // mailto: URI activation (e.g. from browser links) arrives through the
+    // command line below: the app registers HANDLES_COMMAND_LINE, and the
+    // desktop file's %u passes the URI as an argument.
 
     application.connect_command_line({
         let application = application.clone();

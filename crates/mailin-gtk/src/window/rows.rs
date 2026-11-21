@@ -45,10 +45,9 @@ pub(super) const SHORTCUT_ENTRIES: &[ShortcutEntry] = &[
     ShortcutEntry::action("<Control><Shift>a", "Add account", "win.add-account"),
     ShortcutEntry::action("<Control><Shift>n", "New folder", "win.new-folder"),
     ShortcutEntry::action("<Control>comma", "Preferences", "win.preferences"),
-    ShortcutEntry::action(
+    ShortcutEntry::native(
         "Delete",
         "Move selected messages to Trash (when the message list is active)",
-        "win.delete",
     ),
     ShortcutEntry::action(
         "<Control>Delete",
