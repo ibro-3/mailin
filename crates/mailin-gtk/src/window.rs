@@ -1491,6 +1491,20 @@ impl MainWindow {
         });
         this.widgets.window.add_action(&archive_action);
 
+        // Transient feedback from surfaces without their own toast overlay
+        // (e.g. Preferences): `win.toast` with a string payload. Goes through
+        // the same helper as every other toast so the live region mirrors it.
+        let toast_action = gio::SimpleAction::new("toast", Some(glib::VariantTy::STRING));
+        toast_action.connect_activate({
+            let this = Rc::clone(this);
+            move |_, parameter| {
+                if let Some(text) = parameter.and_then(|value| value.str()) {
+                    this.toast(text);
+                }
+            }
+        });
+        this.widgets.window.add_action(&toast_action);
+
         let delete_action = gio::SimpleAction::new("delete", None);
         delete_action.connect_activate({
             let this = Rc::clone(this);
@@ -2573,10 +2587,7 @@ mod reader;
 
 mod attachments;
 use attachments::BatchSave;
-use attachments::{
-    request_save_attachment, save_attachment_to_dir, save_attachments_to_dir,
-    unread_inbox_message_ids,
-};
+use attachments::{request_save_attachment, save_attachment_to_dir, save_attachments_to_dir};
 
 mod rows;
 use rows::SHORTCUT_ENTRIES;

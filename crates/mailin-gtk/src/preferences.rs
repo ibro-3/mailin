@@ -1,9 +1,11 @@
 //! Preferences dialog for the GTK front-end.
 //!
-//! Every widget writes into a working copy of the configuration as it is
-//! changed. When the dialog closes the copy is validated, written to disk and
-//! handed back to the running application through the `on_saved` callback, so
-//! preference changes take effect without restarting Mailin.
+//! Changes apply instantly (GNOME HIG): every widget writes into the working
+//! copy and schedules a debounced save, which validates, writes to disk and
+//! installs the configuration in the running application. Numeric rows are
+//! validated as they are edited — an invalid value is highlighted inline and
+//! never persisted, and the dialog refuses to close until it is corrected, so
+//! no edit is ever silently dropped.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -160,6 +162,63 @@ pub fn show_preferences(
         }
     };
 
+    // Instant apply (GNOME HIG): each change marks the working copy dirty and
+    // (re)starts a short debounce; the save then validates, persists and
+    // installs the configuration without waiting for the dialog to close.
+    let dirty = Rc::new(std::cell::Cell::new(false));
+    let save_generation = Rc::new(std::cell::Cell::new(0u64));
+    let save_source: Rc<RefCell<Option<gtk::glib::SourceId>>> = Rc::new(RefCell::new(None));
+    let schedule_save: Rc<dyn Fn()> = {
+        let config = Rc::clone(&config);
+        let app = Rc::clone(app);
+        let paths = paths.clone();
+        let on_saved = Rc::clone(&on_saved);
+        let dirty = Rc::clone(&dirty);
+        let save_generation = Rc::clone(&save_generation);
+        let save_source = Rc::clone(&save_source);
+        let parent_window = parent_window.clone();
+        Rc::new(move || {
+            dirty.set(true);
+            if let Some(source) = save_source.borrow_mut().take() {
+                source.remove();
+            }
+            let config = Rc::clone(&config);
+            let app = Rc::clone(&app);
+            let paths = paths.clone();
+            let on_saved = Rc::clone(&on_saved);
+            let dirty = Rc::clone(&dirty);
+            let save_generation = Rc::clone(&save_generation);
+            let save_source = Rc::clone(&save_source);
+            let parent_window = parent_window.clone();
+            let source_save_source = Rc::clone(&save_source);
+            let source =
+                gtk::glib::timeout_add_local(std::time::Duration::from_millis(400), move || {
+                    *source_save_source.borrow_mut() = None;
+                    if !dirty.get() {
+                        return gtk::glib::ControlFlow::Break;
+                    }
+                    let candidate = config.borrow().clone();
+                    // Invalid values are flagged on their rows; keep the
+                    // working copy so the user can correct them.
+                    if candidate.validate().is_err() {
+                        return gtk::glib::ControlFlow::Break;
+                    }
+                    dirty.set(false);
+                    attempt_save(
+                        candidate,
+                        paths.clone(),
+                        Rc::clone(&app),
+                        Rc::clone(&on_saved),
+                        Rc::clone(&save_generation),
+                        Rc::clone(&dirty),
+                        parent_window.clone(),
+                    );
+                    gtk::glib::ControlFlow::Break
+                });
+            *save_source.borrow_mut() = Some(source);
+        })
+    };
+
     let dialog = adw::PreferencesDialog::new();
     dialog.set_title("Preferences");
 
@@ -182,6 +241,7 @@ pub fn show_preferences(
     });
     theme_row.connect_selected_notify({
         let config = Rc::clone(&config);
+        let schedule_save = Rc::clone(&schedule_save);
         move |row| {
             let theme = match row.selected() {
                 1 => Theme::Light,
@@ -189,6 +249,9 @@ pub fn show_preferences(
                 _ => Theme::System,
             };
             config.borrow_mut().ui.theme = theme;
+            // The color scheme is safe to apply the moment it is chosen.
+            apply_theme(theme);
+            schedule_save();
         }
     });
     appearance_group.add(&theme_row);
@@ -208,6 +271,7 @@ pub fn show_preferences(
     });
     density_row.connect_selected_notify({
         let config = Rc::clone(&config);
+        let schedule_save = Rc::clone(&schedule_save);
         move |row| {
             let density = match row.selected() {
                 1 => MessageListDensity::Cozy,
@@ -215,32 +279,35 @@ pub fn show_preferences(
                 _ => MessageListDensity::Comfortable,
             };
             config.borrow_mut().ui.message_list_density = density;
+            schedule_save();
         }
     });
     appearance_group.add(&density_row);
 
     let thread_row = adw::ComboRow::new();
     thread_row.set_title("Conversation view");
+    // "Nested" was removed: it rendered identically to Flat. Stored `nested`
+    // values are normalized to Flat when the configuration is loaded.
     thread_row.set_model(Some(&gtk::StringList::new(&[
         "Off (flat list)",
         "Flat (grouped)",
-        "Nested",
     ])));
     thread_row.set_subtitle("Group messages by thread");
-    thread_row.set_selected(match config.borrow().ui.thread_mode {
-        ThreadMode::Off => 0,
+    thread_row.set_selected(match config.borrow().ui.thread_mode.normalized() {
         ThreadMode::Flat => 1,
-        ThreadMode::Nested => 2,
+        _ => 0,
     });
     thread_row.connect_selected_notify({
         let config = Rc::clone(&config);
+        let schedule_save = Rc::clone(&schedule_save);
         move |row| {
-            let mode = match row.selected() {
-                1 => ThreadMode::Flat,
-                2 => ThreadMode::Nested,
-                _ => ThreadMode::Off,
+            let mode = if row.selected() == 1 {
+                ThreadMode::Flat
+            } else {
+                ThreadMode::Off
             };
             config.borrow_mut().ui.thread_mode = mode;
+            schedule_save();
         }
     });
     appearance_group.add(&thread_row);
@@ -252,6 +319,7 @@ pub fn show_preferences(
     restore_appearance.add_css_class("flat");
     restore_appearance.connect_clicked({
         let config = Rc::clone(&config);
+        let schedule_save = Rc::clone(&schedule_save);
         let theme_row = theme_row.clone();
         let density_row = density_row.clone();
         let thread_row = thread_row.clone();
@@ -266,6 +334,7 @@ pub fn show_preferences(
             theme_row.set_selected(0);
             density_row.set_selected(0);
             thread_row.set_selected(0);
+            schedule_save();
         }
     });
     appearance_group.set_header_suffix(Some(&restore_appearance));
@@ -281,7 +350,11 @@ pub fn show_preferences(
     html_row.set_active(config.borrow().ui.html_enabled);
     html_row.connect_active_notify({
         let config = Rc::clone(&config);
-        move |row| config.borrow_mut().ui.html_enabled = row.is_active()
+        let schedule_save = Rc::clone(&schedule_save);
+        move |row| {
+            config.borrow_mut().ui.html_enabled = row.is_active();
+            schedule_save();
+        }
     });
     messages_group.add(&html_row);
 
@@ -292,7 +365,11 @@ pub fn show_preferences(
     remote_row.set_active(config.borrow().ui.remote_content_enabled);
     remote_row.connect_active_notify({
         let config = Rc::clone(&config);
-        move |row| config.borrow_mut().ui.remote_content_enabled = row.is_active()
+        let schedule_save = Rc::clone(&schedule_save);
+        move |row| {
+            config.borrow_mut().ui.remote_content_enabled = row.is_active();
+            schedule_save();
+        }
     });
     messages_group.add(&remote_row);
 
@@ -300,9 +377,13 @@ pub fn show_preferences(
     page_size_row.set_title("Messages per page");
     page_size_row.set_subtitle("Number of messages loaded at once");
     page_size_row.set_value(config.borrow().ui.page_size as f64);
-    page_size_row.connect_notify_local(Some("value"), {
+    attach_numeric_validation(&page_size_row, 1, 1000, {
         let config = Rc::clone(&config);
-        move |row, _| config.borrow_mut().ui.page_size = row.value() as u32
+        let schedule_save = Rc::clone(&schedule_save);
+        move |value| {
+            config.borrow_mut().ui.page_size = value as u32;
+            schedule_save();
+        }
     });
     messages_group.add(&page_size_row);
 
@@ -312,9 +393,16 @@ pub fn show_preferences(
     mark_read_row.set_active(config.borrow().ui.mark_read_on_open);
     mark_read_row.connect_active_notify({
         let config = Rc::clone(&config);
-        move |row| config.borrow_mut().ui.mark_read_on_open = row.is_active()
+        let schedule_save = Rc::clone(&schedule_save);
+        move |row| {
+            config.borrow_mut().ui.mark_read_on_open = row.is_active();
+            schedule_save();
+        }
     });
     messages_group.add(&mark_read_row);
+
+    let quick_item_rows: Rc<RefCell<Vec<(QuickAction, adw::SwitchRow)>>> =
+        Rc::new(RefCell::new(Vec::new()));
 
     let quick_actions_row = adw::SwitchRow::new();
     quick_actions_row.set_title("Quick actions");
@@ -322,12 +410,19 @@ pub fn show_preferences(
     quick_actions_row.set_active(config.borrow().ui.quick_actions);
     quick_actions_row.connect_active_notify({
         let config = Rc::clone(&config);
-        move |row| config.borrow_mut().ui.quick_actions = row.is_active()
+        let schedule_save = Rc::clone(&schedule_save);
+        let quick_item_rows = Rc::clone(&quick_item_rows);
+        move |row| {
+            let active = row.is_active();
+            config.borrow_mut().ui.quick_actions = active;
+            // Dependent rows follow the master switch (GNOME HIG).
+            for (_, item) in quick_item_rows.borrow().iter() {
+                item.set_sensitive(active);
+            }
+            schedule_save();
+        }
     });
     messages_group.add(&quick_actions_row);
-
-    let quick_item_rows: Rc<RefCell<Vec<(QuickAction, adw::SwitchRow)>>> =
-        Rc::new(RefCell::new(Vec::new()));
 
     let restore_messages = gtk::Button::builder()
         .label("Restore defaults")
@@ -336,6 +431,7 @@ pub fn show_preferences(
     restore_messages.add_css_class("flat");
     restore_messages.connect_clicked({
         let config = Rc::clone(&config);
+        let schedule_save = Rc::clone(&schedule_save);
         let html_row = html_row.clone();
         let remote_row = remote_row.clone();
         let page_size_row = page_size_row.clone();
@@ -365,7 +461,9 @@ pub fn show_preferences(
                 .zip(mailin_core::quick_action_restore_states(&actions))
             {
                 row.set_active(active);
+                row.set_sensitive(defaults.ui.quick_actions);
             }
+            schedule_save();
         }
     });
     messages_group.set_header_suffix(Some(&restore_messages));
@@ -383,17 +481,22 @@ pub fn show_preferences(
         let row = adw::SwitchRow::new();
         row.set_title(title);
         row.set_active(config.borrow().ui.quick_action_items.contains(&action));
+        row.set_sensitive(config.borrow().ui.quick_actions);
         row.connect_active_notify({
             let config = Rc::clone(&config);
+            let schedule_save = Rc::clone(&schedule_save);
             move |row| {
-                let mut cfg = config.borrow_mut();
-                if row.is_active() {
-                    if !cfg.ui.quick_action_items.contains(&action) {
-                        cfg.ui.quick_action_items.push(action);
+                {
+                    let mut cfg = config.borrow_mut();
+                    if row.is_active() {
+                        if !cfg.ui.quick_action_items.contains(&action) {
+                            cfg.ui.quick_action_items.push(action);
+                        }
+                    } else {
+                        cfg.ui.quick_action_items.retain(|item| item != &action);
                     }
-                } else {
-                    cfg.ui.quick_action_items.retain(|item| item != &action);
                 }
+                schedule_save();
             }
         });
         messages_group.add(&row);
@@ -413,7 +516,11 @@ pub fn show_preferences(
     notifications_row.set_active(config.borrow().ui.notifications);
     notifications_row.connect_active_notify({
         let config = Rc::clone(&config);
-        move |row| config.borrow_mut().ui.notifications = row.is_active()
+        let schedule_save = Rc::clone(&schedule_save);
+        move |row| {
+            config.borrow_mut().ui.notifications = row.is_active();
+            schedule_save();
+        }
     });
     // B1: a single row does not need a restore-defaults button.
     notifications_group.add(&notifications_row);
@@ -436,9 +543,13 @@ pub fn show_preferences(
         "Default seconds between automatic folder checks; accounts can override it in Edit Account",
     );
     poll_row.set_value(config.borrow().sync.poll_interval_secs as f64);
-    poll_row.connect_notify_local(Some("value"), {
+    attach_numeric_validation(&poll_row, 15, 1800, {
         let config = Rc::clone(&config);
-        move |row, _| config.borrow_mut().sync.poll_interval_secs = row.value() as u64
+        let schedule_save = Rc::clone(&schedule_save);
+        move |value| {
+            config.borrow_mut().sync.poll_interval_secs = value as u64;
+            schedule_save();
+        }
     });
     polling_group.add(&poll_row);
 
@@ -463,12 +574,14 @@ pub fn show_preferences(
     });
     body_row.connect_selected_notify({
         let config = Rc::clone(&config);
+        let schedule_save = Rc::clone(&schedule_save);
         move |row| {
             config.borrow_mut().sync.body_sync = if row.selected() == 1 {
                 mailin_core::config::BodySyncPolicy::Eager
             } else {
                 mailin_core::config::BodySyncPolicy::OnOpen
             };
+            schedule_save();
         }
     });
     body_group.add(&body_row);
@@ -484,9 +597,13 @@ pub fn show_preferences(
         "Drop cached messages older than this many days (0 = forever). Server mail is not touched",
     );
     retention_row.set_value(config.borrow().sync.retention_days as f64);
-    retention_row.connect_notify_local(Some("value"), {
+    attach_numeric_validation(&retention_row, 0, 3650, {
         let config = Rc::clone(&config);
-        move |row, _| config.borrow_mut().sync.retention_days = row.value() as u32
+        let schedule_save = Rc::clone(&schedule_save);
+        move |value| {
+            config.borrow_mut().sync.retention_days = value as u32;
+            schedule_save();
+        }
     });
     retention_group.add(&retention_row);
 
@@ -785,9 +902,10 @@ pub fn show_preferences(
                 )
                 .build();
             let paths = paths.clone();
-            let parent = parent.clone();
+            let dialog_parent = parent.clone();
+            let callback_parent = parent.clone();
             file_dialog.save(
-                parent.as_ref(),
+                dialog_parent.as_ref(),
                 None::<&gtk::gio::Cancellable>,
                 move |result| {
                     let Ok(file) = result else {
@@ -797,26 +915,32 @@ pub fn show_preferences(
                         return;
                     };
                     let paths = paths.clone();
+                    let parent = callback_parent.clone();
                     crate::background::spawn_result(
                         move || {
                             mailin_core::support::backup_local_data(&paths, &destination)
                                 .map_err(|error| error.to_string())
                         },
-                        |result| {
-                            let message = match result {
-                                Ok(Ok(())) => "Backup saved.".to_owned(),
-                                Ok(Err(error)) => {
-                                    format!("Could not save the backup: {error}")
+                        move |result| match result {
+                            Ok(Ok(())) => {
+                                // Transient success: a toast, not a modal
+                                // alert (GNOME HIG feedback patterns).
+                                if let Some(window) = parent {
+                                    use gtk::glib::variant::ToVariant;
+                                    let _ = window.activate_action(
+                                        "win.toast",
+                                        Some(&"Backup saved".to_variant()),
+                                    );
                                 }
-                                Err(failed) => {
-                                    format!("Could not save the backup: {}", failed.message)
-                                }
-                            };
-                            let alert = gtk::AlertDialog::builder().message(message).build();
-                            alert.set_buttons(&["OK"]);
-                            gtk::glib::spawn_future_local(async move {
-                                let _ = alert.choose_future(None::<&gtk::Window>).await;
-                            });
+                            }
+                            Ok(Err(error)) => show_config_error(
+                                &format!("Could not save the backup: {error}"),
+                                parent.as_ref(),
+                            ),
+                            Err(failed) => show_config_error(
+                                &format!("Could not save the backup: {}", failed.message),
+                                parent.as_ref(),
+                            ),
                         },
                     );
                 },
@@ -867,7 +991,10 @@ pub fn show_preferences(
                 }
                 let defaults = Config::default();
                 if let Err(error) = defaults.save(&paths) {
-                    show_config_error(&format!("Could not write the configuration file: {error}"));
+                    show_config_error(
+                        &format!("Could not write the configuration file: {error}"),
+                        parent.as_ref(),
+                    );
                     return;
                 }
                 apply_theme(defaults.ui.theme);
@@ -888,26 +1015,54 @@ pub fn show_preferences(
     about_page.add(&preferences_group);
     dialog.add(&about_page);
 
-    // Validate, persist and hand the new configuration back to the window.
-    // Writing the configuration file touches the disk, so it happens on a
-    // worker; on failure the user can retry the write or discard the
-    // changes — the error text is shown in the alert.
+    // Instant apply: changes are already persisted by the debounced saver.
+    // Closing is only refused while a numeric row holds an invalid value, so
+    // the user can correct it instead of losing the edit silently (P0-8).
+    let numeric_rows: Vec<adw::SpinRow> = vec![
+        page_size_row.clone(),
+        poll_row.clone(),
+        retention_row.clone(),
+    ];
+    dialog.connect_close_attempt({
+        let dialog = dialog.clone();
+        move |_| {
+            if let Some(row) = numeric_rows.iter().find(|row| row.has_css_class("error")) {
+                row.grab_focus();
+                return;
+            }
+            dialog.force_close();
+        }
+    });
+    // Flush any pending debounce so a quick edit-then-close still persists.
     dialog.connect_closed({
         let config = config.clone();
         let paths = paths.clone();
         let app = Rc::clone(app);
         let on_saved = on_saved.clone();
+        let dirty = Rc::clone(&dirty);
+        let save_generation = Rc::clone(&save_generation);
+        let save_source = Rc::clone(&save_source);
+        let parent_window = parent_window.clone();
         move |_| {
-            let candidate = config.borrow().clone();
-            if let Err(error) = candidate.validate() {
-                show_config_error(&error.to_string());
+            if let Some(source) = save_source.borrow_mut().take() {
+                source.remove();
+            }
+            if !dirty.get() {
                 return;
             }
+            let candidate = config.borrow().clone();
+            if candidate.validate().is_err() {
+                return;
+            }
+            dirty.set(false);
             attempt_save(
                 candidate,
                 paths.clone(),
                 Rc::clone(&app),
                 Rc::clone(&on_saved),
+                Rc::clone(&save_generation),
+                Rc::clone(&dirty),
+                parent_window.clone(),
             );
         }
     });
@@ -915,53 +1070,130 @@ pub fn show_preferences(
     dialog.present(Some(parent));
 }
 
-/// Show the "could not save preferences" alert.
-fn show_config_error(message: &str) {
+/// Wire a numeric preference row: validate on every edit, highlight invalid
+/// values inline (the row keeps the `error` class until corrected), and only
+/// write valid values into the configuration. The close guard refuses to
+/// dismiss the dialog while any row is flagged, so no edit is lost silently.
+fn attach_numeric_validation(
+    row: &adw::SpinRow,
+    min: i64,
+    max: i64,
+    on_valid: impl Fn(i64) + 'static,
+) {
+    let subtitle = row.subtitle().map(|s| s.to_string()).unwrap_or_default();
+    let range_hint = if min == max {
+        format!("Must be {min}.")
+    } else {
+        format!("Must be between {min} and {max}.")
+    };
+    let on_valid = Rc::new(on_valid);
+    let check = {
+        let row = row.clone();
+        let on_valid = Rc::clone(&on_valid);
+        move || {
+            let value = row.value();
+            let rounded = value.round();
+            let valid = value.is_finite()
+                && (value - rounded).abs() < f64::EPSILON
+                && rounded >= min as f64
+                && rounded <= max as f64;
+            if valid {
+                row.remove_css_class("error");
+                row.set_subtitle(&subtitle);
+                on_valid(rounded as i64);
+            } else {
+                row.add_css_class("error");
+                row.set_subtitle(&format!("{range_hint} {subtitle}"));
+            }
+        }
+    };
+    row.connect_notify_local(Some("value"), {
+        let check = check.clone();
+        move |_, _| check()
+    });
+    let adjustment = row.adjustment();
+    adjustment.connect_value_changed(move |_| check());
+}
+
+/// Show the "could not save preferences" alert, parented to `parent` so it
+/// is modal to the window the user is working in.
+fn show_config_error(message: &str, parent: Option<&gtk::Window>) {
     let alert = gtk::AlertDialog::builder()
         .message("Couldn't save preferences")
         .detail(message)
         .build();
     alert.set_buttons(&["OK"]);
     alert.set_default_button(0);
+    let parent = parent.cloned();
     gtk::glib::spawn_future_local(async move {
-        let _ = alert.choose_future(None::<&gtk::Window>).await;
+        let _ = alert.choose_future(parent.as_ref()).await;
     });
 }
 
-/// Validate-on-close succeeded: persist the candidate configuration on a
-/// worker and hand it to the running application. On failure offer Retry
-/// (which re-runs this same save) or Discard.
+/// Persist a validated configuration on a worker and hand it to the running
+/// application. `generation`/`dirty` guard against out-of-order writes: if a
+/// newer edit landed while this save was in flight, the result is dropped and
+/// the newer debounce saves the newer state. On failure offer Retry (which
+/// re-runs this same save) or Discard.
 fn attempt_save(
     candidate: mailin_core::Config,
     paths: mailin_core::Paths,
     app: Rc<AppState>,
     on_saved: Rc<dyn Fn()>,
+    generation: Rc<std::cell::Cell<u64>>,
+    dirty: Rc<std::cell::Cell<bool>>,
+    parent: Option<gtk::Window>,
 ) {
+    let my_generation = generation.get() + 1;
+    generation.set(my_generation);
     let saved = candidate.clone();
     let paths_c = paths.clone();
     let app_err = Rc::clone(&app);
     let on_saved_err = Rc::clone(&on_saved);
     let candidate_success = candidate.clone();
+    let generation_done = Rc::clone(&generation);
     crate::background::spawn_result(
         move || {
             saved
                 .save(&paths_c)
                 .map_err(|e| format!("Could not write the configuration file: {e}"))
         },
-        move |result| match result {
-            Ok(Ok(())) => {
-                // Apply theme immediately
-                apply_theme(candidate_success.ui.theme);
-                // Workers (engine) read the same configuration the UI sees.
-                if let Err(error) = app.mailin.install_config(candidate_success.clone()) {
-                    tracing::warn!(%error, "could not install the saved configuration in the running client");
-                }
-                *app.config.borrow_mut() = candidate_success;
-                on_saved();
+        move |result| {
+            // A newer edit superseded this save; its own debounce will write.
+            if generation_done.get() != my_generation {
+                return;
             }
-            Ok(Err(message)) => show_save_error(&message, candidate, paths, app_err, on_saved_err),
-            Err(failed) => {
-                show_save_error(&failed.message, candidate, paths, app_err, on_saved_err)
+            match result {
+                Ok(Ok(())) => {
+                    // Apply theme immediately
+                    apply_theme(candidate_success.ui.theme);
+                    // Workers (engine) read the same configuration the UI sees.
+                    if let Err(error) = app.mailin.install_config(candidate_success.clone()) {
+                        tracing::warn!(%error, "could not install the saved configuration in the running client");
+                    }
+                    *app.config.borrow_mut() = candidate_success;
+                    on_saved();
+                }
+                Ok(Err(message)) => show_save_error(
+                    &message,
+                    candidate,
+                    paths,
+                    app_err,
+                    on_saved_err,
+                    generation,
+                    dirty,
+                    parent,
+                ),
+                Err(failed) => show_save_error(
+                    &failed.message,
+                    candidate,
+                    paths,
+                    app_err,
+                    on_saved_err,
+                    generation,
+                    dirty,
+                    parent,
+                ),
             }
         },
     );
@@ -969,12 +1201,16 @@ fn attempt_save(
 
 /// The write failed: show the error with a Retry button so the user's
 /// changes are not silently lost (B2).
+#[allow(clippy::too_many_arguments)]
 fn show_save_error(
     message: &str,
     candidate: mailin_core::Config,
     paths: mailin_core::Paths,
     app: Rc<AppState>,
     on_saved: Rc<dyn Fn()>,
+    generation: Rc<std::cell::Cell<u64>>,
+    dirty: Rc<std::cell::Cell<bool>>,
+    parent: Option<gtk::Window>,
 ) {
     let alert = gtk::AlertDialog::builder()
         .message("Couldn't save preferences")
@@ -986,10 +1222,13 @@ fn show_save_error(
     alert.set_cancel_button(0);
     alert.set_default_button(1);
     gtk::glib::spawn_future_local(async move {
-        let response = alert.choose_future(None::<&gtk::Window>).await;
-        // 1 = Retry save, 0/discarded = Discard changes.
-        if matches!(response, Ok(1)) {
-            attempt_save(candidate, paths, app, on_saved);
+        let response = alert.choose_future(parent.as_ref()).await;
+        match response {
+            // 1 = Retry save.
+            Ok(1) => attempt_save(candidate, paths, app, on_saved, generation, dirty, parent),
+            // 0 = Discard changes: drop the unsaved edits explicitly.
+            Ok(0) => dirty.set(false),
+            _ => {}
         }
     });
 }

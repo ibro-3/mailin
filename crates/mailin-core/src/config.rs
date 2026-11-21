@@ -118,8 +118,21 @@ pub enum ThreadMode {
     Off,
     /// Group by conversation, expand/collapse threads.
     Flat,
-    /// Group by conversation with nested indentation (future).
+    /// Historical variant that rendered identically to `Flat`; accepted when
+    /// reading older configuration files and normalized to `Flat`. The option
+    /// was removed from the UI because it never produced nested indentation.
+    #[serde(alias = "nested")]
     Nested,
+}
+
+impl ThreadMode {
+    /// Collapse the historical `Nested` variant to `Flat`.
+    pub const fn normalized(self) -> Self {
+        match self {
+            Self::Nested => Self::Flat,
+            other => other,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -368,14 +381,17 @@ impl Config {
             Err(e) => return Err(Error::Io(e)),
         };
         match toml::from_str::<Self>(&text) {
-            Ok(config) => match config.validate() {
-                Ok(()) => Ok((config, None)),
-                Err(error) => {
-                    let moved = Self::rename_aside(&file);
-                    tracing::error!(%error, path = %file.display(), "ignoring invalid preferences");
-                    Ok((Self::default(), Some(Self::recovery_report(&error, moved))))
+            Ok(mut config) => {
+                config.ui.thread_mode = config.ui.thread_mode.normalized();
+                match config.validate() {
+                    Ok(()) => Ok((config, None)),
+                    Err(error) => {
+                        let moved = Self::rename_aside(&file);
+                        tracing::error!(%error, path = %file.display(), "ignoring invalid preferences");
+                        Ok((Self::default(), Some(Self::recovery_report(&error, moved))))
+                    }
                 }
-            },
+            }
             Err(error) => {
                 let moved = Self::rename_aside(&file);
                 tracing::error!(%error, path = %file.display(), "ignoring broken preferences");
@@ -389,7 +405,10 @@ impl Config {
         let file = paths.config_file();
         match std::fs::read_to_string(&file) {
             Ok(text) => {
-                toml::from_str(&text).map_err(|e| Error::Config(format!("{}: {e}", file.display())))
+                let mut config: Self = toml::from_str(&text)
+                    .map_err(|e| Error::Config(format!("{}: {e}", file.display())))?;
+                config.ui.thread_mode = config.ui.thread_mode.normalized();
+                Ok(config)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(Error::Io(e)),
@@ -501,6 +520,21 @@ fn restrict_to_owner(_path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_thread_mode_is_accepted_and_normalized_to_flat() {
+        // Older config files may still say `nested`; loading must not fail.
+        let config: Config = toml::from_str("[ui]\nthread_mode = \"nested\"\n").unwrap();
+        assert_eq!(config.ui.thread_mode, ThreadMode::Nested);
+        assert_eq!(config.ui.thread_mode.normalized(), ThreadMode::Flat);
+        assert_eq!(ThreadMode::Off.normalized(), ThreadMode::Off);
+        assert_eq!(ThreadMode::Flat.normalized(), ThreadMode::Flat);
+        // Serialization writes the normalized form back.
+        let mut config = config;
+        config.ui.thread_mode = config.ui.thread_mode.normalized();
+        let text = toml::to_string(&config).unwrap();
+        assert!(text.contains("thread_mode = \"flat\""));
+    }
 
     #[test]
     fn quick_action_restore_states_match_defaults() {
