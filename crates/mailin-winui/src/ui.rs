@@ -304,6 +304,26 @@ pub fn set_app_bar_label(button: &mailin_winui_sys::Button, label: &str) -> Resu
     Ok(())
 }
 
+/// A settings card: an Expander with a titled header wrapping a section's
+/// controls (P2-4). This is the native WASDK approximation of the Windows 11
+/// SettingsCard/SettingsExpander pattern (those are CommunityToolkit controls,
+/// not in the App SDK). `expanded` sets the initial disclosure state.
+pub fn settings_card(
+    title: &str,
+    content: &impl Interface,
+    expanded: bool,
+) -> Result<mailin_winui_sys::Expander> {
+    let expander = mailin_winui_sys::Expander::new().context("could not create a settings card")?;
+    let header: windows_core::IInspectable = heading3(title)?.cast()?;
+    expander.SetHeader(&header)?;
+    expander.SetIsExpanded(expanded)?;
+    set_content(&expander, content)?;
+    // Stretch so the card fills the dialog width like a SettingsCard.
+    let element: mailin_winui_sys::FrameworkElement = expander.cast()?;
+    element.SetHorizontalAlignment(HorizontalAlignment::Stretch)?;
+    Ok(expander)
+}
+
 /// An icon button with a label beside it. Used for the toolbar, where text
 /// keeps the action discoverable while the glyph speeds up recognition.
 pub fn icon_button(

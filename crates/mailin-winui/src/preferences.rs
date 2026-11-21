@@ -78,7 +78,10 @@ pub fn show_preferences(
 
     let (general_panel, general) =
         create_general_section(&config.read().unwrap_or_else(|err| err.into_inner()))?;
-    ui::append(&main_panel, &general_panel)?;
+    ui::append(
+        &main_panel,
+        &ui::settings_card("General", &general_panel, true)?,
+    )?;
 
     // "Restore message defaults" only resets the controls; the dialog stays
     // transactional, so the live config is left untouched until "Save".
@@ -130,7 +133,10 @@ pub fn show_preferences(
 
     let (sync_panel, sync) =
         create_sync_section(&config.read().unwrap_or_else(|err| err.into_inner()))?;
-    ui::append(&main_panel, &sync_panel)?;
+    ui::append(
+        &main_panel,
+        &ui::settings_card("Synchronization", &sync_panel, false)?,
+    )?;
     let accounts_panel = create_accounts_section(
         state,
         xaml_root,
@@ -138,18 +144,26 @@ pub fn show_preferences(
         Arc::clone(&on_saved),
         std::rc::Rc::clone(&on_remove_account),
     )?;
-    ui::append(&main_panel, &accounts_panel)?;
+    ui::append(
+        &main_panel,
+        &ui::settings_card("Accounts", &accounts_panel, false)?,
+    )?;
     let encryption_panel = create_encryption_section(state, events)?;
-    ui::append(&main_panel, &encryption_panel)?;
+    ui::append(
+        &main_panel,
+        &ui::settings_card("Encryption", &encryption_panel, false)?,
+    )?;
     // Plugins are experimental; the page is built and shown only when the
     // forwarding feature is enabled.
     #[cfg(feature = "experimental")]
     let plugins_panel = create_plugins_section(state, events)?;
     let support_panel = create_support_section(state, &paths, events)?;
-    ui::append(&main_panel, &support_panel)?;
+    ui::append(
+        &main_panel,
+        &ui::settings_card("Support", &support_panel, false)?,
+    )?;
     // Advanced section: restore every preference to its default (B2).
     let advanced_panel = ui::stack_md(mailin_winui_sys::Orientation::Vertical)?;
-    ui::append(&advanced_panel, &ui::heading3("Advanced")?)?;
     ui::append(
         &advanced_panel,
         &ui::body_text(
@@ -188,10 +202,16 @@ pub fn show_preferences(
     ui::append(&reset_confirm_buttons, &reset_confirm_no)?;
     ui::append(&reset_confirm_panel, &reset_confirm_buttons)?;
     ui::append(&advanced_panel, &reset_confirm_panel)?;
-    ui::append(&main_panel, &advanced_panel)?;
+    ui::append(
+        &main_panel,
+        &ui::settings_card("Advanced", &advanced_panel, false)?,
+    )?;
 
     #[cfg(feature = "experimental")]
-    ui::append(&main_panel, &plugins_panel)?;
+    ui::append(
+        &main_panel,
+        &ui::settings_card("Plugins", &plugins_panel, false)?,
+    )?;
 
     // Inline error line; shown when the configuration is rejected and the
     // dialog stays open instead of closing silently.
@@ -481,7 +501,6 @@ fn apply_theme(theme: Theme) {
 
 fn create_general_section(config: &Config) -> Result<(StackPanel, GeneralRows)> {
     let panel = ui::stack_md(mailin_winui_sys::Orientation::Vertical)?;
-    ui::append(&panel, &ui::heading3("General")?)?;
 
     let theme_index = match config.ui.theme {
         Theme::System => 0,
@@ -670,7 +689,6 @@ fn create_general_section(config: &Config) -> Result<(StackPanel, GeneralRows)> 
 
 fn create_sync_section(config: &Config) -> Result<(StackPanel, SyncRows)> {
     let panel = ui::stack_md(mailin_winui_sys::Orientation::Vertical)?;
-    ui::append(&panel, &ui::heading3("Synchronization")?)?;
 
     let poll_index = match config.sync.poll_interval_secs {
         15 => 0,
@@ -831,7 +849,6 @@ fn create_accounts_section(
     on_remove: std::rc::Rc<dyn Fn(AccountId)>,
 ) -> Result<StackPanel> {
     let panel = ui::stack_md(mailin_winui_sys::Orientation::Vertical)?;
-    ui::append(&panel, &ui::heading3("Accounts")?)?;
     ui::append(
         &panel,
         &ui::body_text(
@@ -876,7 +893,6 @@ fn create_accounts_section(
 
 fn create_encryption_section(state: &Arc<AppState>, events: &ui::Revokers) -> Result<StackPanel> {
     let panel = ui::stack_md(mailin_winui_sys::Orientation::Vertical)?;
-    ui::append(&panel, &ui::heading3("Encryption")?)?;
     ui::append(
         &panel,
         &ui::body_text("Manage the OpenPGP keys used to encrypt, sign, decrypt and verify mail.")?,
@@ -935,7 +951,6 @@ fn create_encryption_section(state: &Arc<AppState>, events: &ui::Revokers) -> Re
 #[cfg(feature = "experimental")]
 fn create_plugins_section(state: &Arc<AppState>, events: &ui::Revokers) -> Result<StackPanel> {
     let panel = ui::stack_md(mailin_winui_sys::Orientation::Vertical)?;
-    ui::append(&panel, &ui::heading3("Plugins")?)?;
     ui::append(
         &panel,
         &ui::body_text(
@@ -1009,7 +1024,6 @@ fn create_support_section(
     events: &ui::Revokers,
 ) -> Result<StackPanel> {
     let panel = ui::stack_md(mailin_winui_sys::Orientation::Vertical)?;
-    ui::append(&panel, &ui::heading3("Support")?)?;
     ui::append(
         &panel,
         &ui::body_text("Share diagnostics or keep a copy of your local mail cache.")?,
