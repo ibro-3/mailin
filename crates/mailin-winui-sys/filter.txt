@@ -134,10 +134,17 @@ Microsoft.UI.Xaml.Controls.MenuFlyoutItemBase
 Microsoft.UI.Xaml.Controls.IMenuFlyoutItemBase
 Microsoft.UI.Xaml.UIElement
 Microsoft.UI.Xaml.DragEventArgs
+Microsoft.UI.Xaml.IDragEventArgs
 Microsoft.UI.Xaml.DropCompletedEventArgs
 Windows.ApplicationModel.DataTransfer.DataPackage
+Windows.ApplicationModel.DataTransfer.IDataPackage
 Windows.ApplicationModel.DataTransfer.DataPackageView
+Windows.ApplicationModel.DataTransfer.IDataPackageView
 Windows.ApplicationModel.DataTransfer.DataPackageOperation
+Windows.ApplicationModel.DataTransfer.StandardDataFormats
+Windows.ApplicationModel.DataTransfer.IStandardDataFormatsStatics
+Windows.Storage.IStorageFile
+Windows.Storage.IStorageItem
 Microsoft.UI.Xaml.DragUIOverride
 Microsoft.UI.Xaml.Controls.Primitives.FlyoutBase
 Microsoft.UI.Xaml.Controls.Primitives.IFlyoutBase

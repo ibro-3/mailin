@@ -8,6 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
+use anyhow::Context;
 use mailin_core::ComposeAttachment;
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
@@ -381,6 +382,86 @@ pub fn load_attachment(path: &Path) -> Result<ComposeAttachment, String> {
         ));
     }
     Ok(ComposeAttachment::new(name, mime_type(path), data))
+}
+
+/// Enable file drag-and-drop on `element` (5.6). Dropped files are loaded as
+/// attachments and handed to `on_files` on the UI thread. The extraction runs
+/// asynchronously (GetStorageItemsAsync); the callback is marshalled back via
+/// the dispatcher queue captured at setup time.
+pub fn enable_file_drop(
+    element: &mailin_winui_sys::UIElement,
+    on_files: impl Fn(Vec<PathBuf>) + 'static,
+) -> anyhow::Result<windows_core::EventRevoker> {
+    use windows_core::Interface as _;
+    // The UI callback is parked in an Rc slot handed across the async boundary
+    // as a raw address (same pattern as webview::enqueue_ui_boxed).
+    type DropCallbackSlot =
+        std::rc::Rc<std::cell::RefCell<Option<std::rc::Rc<dyn Fn(Vec<PathBuf>)>>>>;
+    element.SetAllowDrop(true)?;
+    let queue = mailin_winui_sys::DispatcherQueue::GetForCurrentThread()
+        .context("the UI thread has no dispatcher queue")?;
+    let on_files = std::rc::Rc::new(on_files);
+    let revoker = element.Drop(move |_, args| {
+        let Some(args) = args.as_ref() else {
+            return;
+        };
+        let Ok(data) = args.Data() else {
+            return;
+        };
+        let Ok(view) = data.GetView() else {
+            return;
+        };
+        let Ok(format) = mailin_winui_sys::StandardDataFormats::StorageItems() else {
+            return;
+        };
+        if !view.Contains(&format).unwrap_or(false) {
+            return;
+        }
+        let Ok(operation) = view.GetStorageItemsAsync() else {
+            return;
+        };
+        let queue = queue.clone();
+        let on_files = std::rc::Rc::clone(&on_files);
+        // The completion runs on a thread-pool thread; only Send data crosses
+        // it. The paths are extracted there, then the UI callback is enqueued.
+        let slot: DropCallbackSlot = std::rc::Rc::new(std::cell::RefCell::new(Some(on_files)));
+        let slot_addr = std::rc::Rc::into_raw(slot) as usize;
+        let _ = operation.when(move |result| {
+            let paths: Vec<PathBuf> = result
+                .map(|items| {
+                    let mut paths = Vec::new();
+                    for item in items {
+                        if let Ok(path) = item.Path() {
+                            paths.push(PathBuf::from(path.to_string()));
+                        }
+                    }
+                    paths
+                })
+                .unwrap_or_default();
+            // The handler is Fn (may be called once); take the paths out of a
+            // cell so the move happens exactly once.
+            let paths = std::cell::RefCell::new(Some(paths));
+            // SAFETY: reconstruct the exact Rc leaked above, once, on the UI
+            // thread (same pattern as webview::enqueue_ui_boxed).
+            let handler = mailin_winui_sys::DispatcherQueueHandler::new(move || {
+                let Some(paths) = paths.borrow_mut().take() else {
+                    return;
+                };
+                let slot = unsafe {
+                    std::rc::Rc::from_raw(
+                        slot_addr
+                            as *const std::cell::RefCell<Option<std::rc::Rc<dyn Fn(Vec<PathBuf>)>>>,
+                    )
+                };
+                if let Some(callback) = slot.borrow_mut().take() {
+                    callback(paths);
+                }
+            });
+            let _ = queue.TryEnqueue(handler.to_ref());
+        });
+        let _ = args.SetHandled(true);
+    })?;
+    Ok(revoker)
 }
 
 /// Write attachment bytes to the path chosen by the user.

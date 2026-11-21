@@ -38,6 +38,27 @@ impl core::ops::Deref for IRandomAccessStream {
     }
 }
 
+impl core::ops::Deref for IStorageFile {
+    type Target = IStorageItem;
+    fn deref(&self) -> &Self::Target {
+        unsafe { core::mem::transmute(self) }
+    }
+}
+
+impl core::ops::Deref for IStorageFolder {
+    type Target = IStorageItem;
+    fn deref(&self) -> &Self::Target {
+        unsafe { core::mem::transmute(self) }
+    }
+}
+
+impl core::ops::Deref for IStorageStreamTransaction {
+    type Target = IClosable;
+    fn deref(&self) -> &Self::Target {
+        unsafe { core::mem::transmute(self) }
+    }
+}
+
 impl core::ops::Deref for IToastNotificationActivatedEventArgs {
     type Target = IActivatedEventArgs;
     fn deref(&self) -> &Self::Target {

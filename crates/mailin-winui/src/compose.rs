@@ -941,6 +941,49 @@ pub fn present(
         }
     })?);
 
+    // Drag-and-drop files onto the composer to attach them (5.6), mirroring
+    // the GTK composer's DropTarget.
+    {
+        let list = attachment_list.clone();
+        let title = attachments_title.clone();
+        let attachments = Arc::clone(&attachments);
+        let events = attachment_events.clone();
+        let banner = error.clone();
+        let mark_dirty = Rc::clone(&mark_dirty);
+        let root_element: mailin_winui_sys::UIElement = root.cast()?;
+        let drop_revoker = platform::enable_file_drop(&root_element, move |paths| {
+            let mut failed = None;
+            for path in paths {
+                match platform::load_attachment(&path) {
+                    Ok(attachment) => {
+                        if let Ok(mut items) = attachments.lock() {
+                            items.push(attachment);
+                        }
+                        mark_dirty();
+                    }
+                    Err(message) => failed = Some(message),
+                }
+            }
+            match failed {
+                Some(message) => {
+                    let _ = banner.SetText(&message);
+                    let _ = ui::set_visible(&banner, true);
+                }
+                None => {
+                    let _ = ui::set_visible(&banner, false);
+                }
+            }
+            rebuild_attachments(
+                &list,
+                &title,
+                &attachments,
+                &events,
+                Some(Rc::clone(&mark_dirty)),
+            );
+        })?;
+        revokers.keep(drop_revoker);
+    }
+
     let on_sent: Arc<dyn Fn() + 'static> = Arc::new(on_sent);
     let send_encrypt = encrypt_toggle.clone();
     let send_sign = sign_toggle.clone();
