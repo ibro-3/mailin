@@ -512,6 +512,55 @@ pub fn on_text_changed(textbox: &TextBox, handler: impl Fn() + 'static) -> Resul
     Ok(textbox.TextChanged(move |_, _| handler())?)
 }
 
+/// Validate a recipient field's addresses and highlight it when invalid (5.5).
+/// An empty field is valid (no recipients required yet). Returns whether the
+/// current text parses; the field gets an error border + tooltip when not.
+pub fn validate_recipient_field(textbox: &TextBox) -> bool {
+    let text = text_value(textbox);
+    if text.trim().is_empty() {
+        let _ = clear_recipient_error(textbox);
+        return true;
+    }
+    match mailin_core::compose::recipient_addresses(&text) {
+        Ok(_) => {
+            let _ = clear_recipient_error(textbox);
+            true
+        }
+        Err(error) => {
+            if let Ok(control) = textbox.cast::<IControl>() {
+                if let Ok(brush) = solid_brush(design_tokens::tokens().colors.error) {
+                    let _ = control.SetBorderBrush(&brush);
+                    let _ = control.SetBorderThickness(Thickness {
+                        left: 1.0,
+                        top: 1.0,
+                        right: 1.0,
+                        bottom: 1.0,
+                    });
+                }
+            }
+            let _ = set_tooltip(textbox, &error.to_string());
+            false
+        }
+    }
+}
+
+/// Remove the error highlight from a recipient field.
+fn clear_recipient_error(textbox: &TextBox) -> Result<()> {
+    let control: IControl = textbox.cast()?;
+    control.SetBorderThickness(Thickness {
+        left: 0.0,
+        top: 0.0,
+        right: 0.0,
+        bottom: 0.0,
+    })?;
+    // Restore the default tooltip (the field's accessible description).
+    let name = AutomationProperties::GetName(textbox).unwrap_or_default();
+    if !name.is_empty() {
+        let _ = set_tooltip(textbox, &name);
+    }
+    Ok(())
+}
+
 /// Attach a `SelectionChanged` handler to a selector (for example a combo box).
 pub fn on_selection_changed(
     selector: &impl Interface,

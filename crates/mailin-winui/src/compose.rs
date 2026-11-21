@@ -594,6 +594,15 @@ pub fn present(
     setup_contact_autocomplete(&cc, &cc_suggestions, &app, account_id, &revokers)?;
     setup_contact_autocomplete(&bcc, &bcc_suggestions, &app, account_id, &revokers)?;
 
+    // Inline recipient validation: highlight a field as soon as its addresses
+    // stop parsing, mirroring the GTK composer (5.5).
+    for field in [&to, &cc, &bcc] {
+        let field_for_validate = field.clone();
+        revokers.keep(ui::on_text_changed(field, move || {
+            ui::validate_recipient_field(&field_for_validate);
+        })?);
+    }
+
     // Attachments
     let attachments_title = ui::subheading("Attachments")?;
     ui::set_visible(&attachments_title, false)?;
@@ -963,6 +972,19 @@ pub fn present(
             let cc_value = ui::text_value(&cc);
             let bcc_value = ui::text_value(&bcc);
             let subject_value = ui::text_value(&subject);
+
+            // Inline recipient validation before sending (5.5): highlight any
+            // field whose addresses do not parse and keep the draft open.
+            let mut recipients_ok = true;
+            for field in [&to, &cc, &bcc] {
+                recipients_ok &= ui::validate_recipient_field(field);
+            }
+            if !recipients_ok {
+                let _ = banner.SetText("Check the recipient addresses — one or more are invalid.");
+                let _ = ui::set_visible(&banner, true);
+                let _ = ui::set_enabled(&send, true);
+                return;
+            }
 
             let pgp = PgpOptions {
                 encrypt: send_encrypt.IsOn().unwrap_or(false),
