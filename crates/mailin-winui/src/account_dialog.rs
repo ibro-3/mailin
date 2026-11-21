@@ -916,10 +916,8 @@ pub fn present(
             let _ = ui::set_button_label(&advanced_toggle, label);
             // Focus the first revealed control so keyboard users land in the
             // newly disclosed section (7.7).
-            if open {
-                if let Ok(element) = name_for_focus.cast::<mailin_winui_sys::IUIElement>() {
-                    let _ = element.Focus(mailin_winui_sys::FocusState::Programmatic);
-                }
+            if open && let Ok(element) = name_for_focus.cast::<mailin_winui_sys::IUIElement>() {
+                let _ = element.Focus(mailin_winui_sys::FocusState::Programmatic);
             }
         }
     });
