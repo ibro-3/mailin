@@ -77,6 +77,11 @@ pub(super) const SHORTCUT_ENTRIES: &[ShortcutEntry] = &[
     ),
     // Handler-based / native GTK behavior (no application action).
     ShortcutEntry::native("<Control>Return", "Send message (in composer)"),
+    ShortcutEntry::native("<Control>s", "Save draft (in composer)"),
+    ShortcutEntry::native(
+        "Escape",
+        "Close the composer (asks when there are unsaved changes)",
+    ),
     ShortcutEntry::native("<Control>a", "Select all messages"),
     ShortcutEntry::native("Escape", "Clear message selection"),
     ShortcutEntry::native(
@@ -93,6 +98,7 @@ pub(super) const SHORTCUT_ENTRIES: &[ShortcutEntry] = &[
     ),
     ShortcutEntry::native("F1", "Show this help"),
     ShortcutEntry::native("<Control>slash", "Show this help (alternate)"),
+    ShortcutEntry::native("<Control>question", "Show this help (alternate)"),
 ];
 
 /// One row of [`SHORTCUT_ENTRIES`].

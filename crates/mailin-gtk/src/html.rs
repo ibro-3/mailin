@@ -20,6 +20,39 @@ fn webview_background(dark: bool) -> gtk::gdk::RGBA {
     }
 }
 
+/// Follow the GNOME text-scaling factor (Settings → Accessibility → Large
+/// Text) so HTML bodies scale like the rest of the desktop. Zoom is text-only:
+/// images and layout keep their size. Missing schema (non-GNOME sessions) or
+/// an out-of-range value falls back to 1.0.
+pub fn follow_text_scaling(view: &webkit6::WebView) {
+    // The schema only exists in GNOME sessions; elsewhere keep the default
+    // zoom instead of aborting on a missing schema.
+    let schema_installed = gtk::gio::SettingsSchemaSource::default()
+        .and_then(|source| source.lookup("org.gnome.desktop.interface", true))
+        .is_some();
+    if !schema_installed {
+        return;
+    }
+    let settings = gtk::gio::Settings::new("org.gnome.desktop.interface");
+    let apply = |settings: &gtk::gio::Settings, view: &webkit6::WebView| {
+        let factor = settings.double("text-scaling-factor");
+        let factor = if factor.is_finite() && factor > 0.0 {
+            factor.clamp(0.5, 3.0)
+        } else {
+            1.0
+        };
+        view.set_zoom_level(factor);
+    };
+    if let Some(settings) = webkit6::prelude::WebViewExt::settings(view) {
+        settings.set_zoom_text_only(true);
+    }
+    apply(&settings, view);
+    settings.connect_changed(Some("text-scaling-factor"), {
+        let view = view.clone();
+        move |settings, _| apply(settings, &view)
+    });
+}
+
 /// Create a WebView locked down for email rendering.
 ///
 /// Links are handed to the desktop instead of navigating the reader.
@@ -52,6 +85,8 @@ pub fn new_view() -> webkit6::WebView {
             view.set_background_color(&webview_background(manager.is_dark()));
         });
     }
+    // Respect the desktop text-scaling factor (R3).
+    follow_text_scaling(&view);
 
     view.connect_decide_policy(|_, decision, kind| {
         if kind != webkit6::PolicyDecisionType::NavigationAction

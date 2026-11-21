@@ -56,6 +56,16 @@ use webkit6::javascriptcore::Value as JSValue;
 use webkit6::prelude::*;
 use webkit6::{UserContentManager, WebView};
 
+/// Editor background matching the document's `light-dark()` palette, so the
+/// WebView does not flash the wrong scheme before the document loads.
+fn editor_background(dark: bool) -> gdk::RGBA {
+    if dark {
+        gdk::RGBA::new(0.117647, 0.117647, 0.117647, 1.0) // #1e1e1e
+    } else {
+        gdk::RGBA::new(1.0, 1.0, 1.0, 1.0) // #ffffff
+    }
+}
+
 /// Maximum size of a single attached file, shared with the WinUI client.
 /// Larger files would make the SQLite outbox and the SMTP submission
 /// needlessly fragile.
@@ -165,6 +175,82 @@ fn now_hh_mm() -> String {
     }
 }
 
+/// Ask for a link URL in an Adw dialog and apply it to the editor's saved
+/// selection. The selection is saved before the dialog steals focus; the
+/// insert script restores it. Only web/mail addresses are accepted.
+fn link_dialog(parent: &adw::Window, webview: &WebView) {
+    // Remember the selection before the dialog takes focus.
+    webview.evaluate_javascript(
+        "__mailinSaveRange();",
+        None,
+        None,
+        None::<&gio::Cancellable>,
+        |_| {},
+    );
+
+    let dialog = adw::AlertDialog::builder()
+        .heading("Insert link")
+        .body("The link is applied to the selected text, or inserted at the cursor.")
+        .build();
+    dialog.add_response("cancel", "Cancel");
+    dialog.add_response("insert", "Insert");
+    dialog.set_response_appearance("insert", adw::ResponseAppearance::Suggested);
+    dialog.set_default_response(Some("insert"));
+    dialog.set_close_response("cancel");
+
+    let entry = adw::EntryRow::builder().title("Address").build();
+    entry.set_input_purpose(gtk::InputPurpose::Url);
+    dialog.set_extra_child(Some(&entry));
+
+    let webview = webview.clone();
+    let prior_focus = gtk::prelude::RootExt::focus(parent);
+    let parent_for_focus = parent.clone();
+    let parent_for_present = parent.clone();
+    let entry_for_response = entry.clone();
+    dialog.connect_response(None, move |_dialog, response| {
+        if response == "insert" {
+            let url = entry_for_response.text().trim().to_owned();
+            if url.starts_with("https://")
+                || url.starts_with("http://")
+                || url.starts_with("mailto:")
+            {
+                let url_json = serde_json::to_string(&url).unwrap_or_else(|_| "\"\"".to_owned());
+                let script = format!(
+                    "(function() {{ \
+                        var selection = window.getSelection(); \
+                        if (window.__mailinRange) {{ \
+                            selection.removeAllRanges(); \
+                            selection.addRange(window.__mailinRange); \
+                        }} \
+                        var url = {url_json}; \
+                        if (selection && !selection.isCollapsed) {{ \
+                            document.execCommand('createLink', false, url); \
+                        }} else {{ \
+                            var anchor = document.createElement('a'); \
+                            anchor.href = url; \
+                            anchor.textContent = url; \
+                            document.execCommand('insertHTML', false, anchor.outerHTML); \
+                        }} \
+                    }})();"
+                );
+                webview.evaluate_javascript(&script, None, None, None::<&gio::Cancellable>, |_| {});
+            } else {
+                entry_for_response.add_css_class("error");
+                entry_for_response.set_tooltip_text(Some(
+                    "Enter an address starting with https://, http:// or mailto:",
+                ));
+            }
+        }
+        if let Some(focus) = prior_focus.clone() {
+            let _ = focus.grab_focus();
+        } else {
+            let _ = parent_for_focus.grab_focus();
+        }
+    });
+    dialog.present(Some(&parent_for_present));
+    entry.grab_focus();
+}
+
 pub fn present(
     parent: &gtk::Window,
     app: Rc<AppState>,
@@ -264,6 +350,19 @@ pub fn present(
         .build();
     webview.set_vexpand(true);
     webview.set_hexpand(true);
+    // The editor follows the app color scheme like every other surface
+    // (P1-G2): match the document's light-dark() palette so the view does not
+    // flash white behind a dark window, and track scheme changes live.
+    let style_manager = adw::StyleManager::default();
+    webview.set_background_color(&editor_background(style_manager.is_dark()));
+    {
+        let webview = webview.clone();
+        style_manager.connect_dark_notify(move |manager| {
+            webview.set_background_color(&editor_background(manager.is_dark()));
+        });
+    }
+    // Respect the desktop text-scaling factor, like the reader (P1-G2).
+    crate::html::follow_text_scaling(&webview);
 
     // Initialize the contenteditable editor
     let initial_html = if draft.html_body.is_some() {
@@ -280,6 +379,7 @@ pub fn present(
 <html lang="en">
 <head>
     <meta charset="utf-8">
+    <meta name="color-scheme" content="light dark">
     <style>
         body {{
             font-family: system-ui, sans-serif;
@@ -288,11 +388,14 @@ pub fn present(
             padding: 12px;
             margin: 0;
             min-height: 200px;
+            background: light-dark(#ffffff, #1e1e1e);
+            color: light-dark(#1c1c1c, #eeeeee);
         }}
         img {{ max-width: 100%; height: auto; }}
-        blockquote {{ margin-left: 1em; padding-left: 1em; border-left: 3px solid #ccc; }}
+        blockquote {{ margin-left: 1em; padding-left: 1em; border-left: 3px solid rgba(128, 128, 128, 0.4); }}
         ul, ol {{ padding-left: 2em; }}
-        pre {{ background: #f5f5f5; padding: 0.5em; overflow: auto; }}
+        pre {{ background: light-dark(#f5f5f5, #2a2a2a); padding: 0.5em; overflow: auto; }}
+        a {{ color: light-dark(#1c71d8, #78aeed); }}
     </style>
     <script>
         window.__mailinRange = null;
@@ -416,15 +519,14 @@ pub fn present(
         }
         let cmd_str = cmd.to_string();
         let webview_clone = webview.clone();
+        let window_for_link = window.clone();
+        let popover_for_link = format_popover.clone();
         btn.connect_clicked(move |_| {
             if cmd_str == "link" {
-                webview_clone.evaluate_javascript(
-                    "const url = prompt('Enter URL:'); if (url) document.execCommand('createLink', false, url);",
-                    None,
-                    None,
-                    None::<&gio::Cancellable>,
-                    |_| {},
-                );
+                // A script prompt() is unstyled and cannot be validated; ask
+                // for the URL in an Adw dialog instead (P1-G2).
+                popover_for_link.popdown();
+                link_dialog(&window_for_link, &webview_clone);
             } else if cmd_str == "formatBlock" && label == "Quote" {
                 webview_clone.evaluate_javascript(
                     "document.execCommand('formatBlock', false, 'blockquote');",
@@ -615,8 +717,18 @@ pub fn present(
     let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
     content.append(&banner);
     content.append(&page_scroller);
-    toolbar.set_content(Some(&content));
+    // Transient confirmations (draft saved, template saved) are toasts; the
+    // banner stays for persistent conditions the user must act on (P1-G2).
+    let toast_overlay = adw::ToastOverlay::new();
+    toast_overlay.set_child(Some(&content));
+    toolbar.set_content(Some(&toast_overlay));
     window.set_content(Some(&toolbar));
+    let compose_toast: Rc<dyn Fn(&str)> = {
+        let toast_overlay = toast_overlay.clone();
+        Rc::new(move |text: &str| {
+            toast_overlay.add_toast(adw::Toast::new(text));
+        })
+    };
 
     // Validate key availability as soon as the user asks for PGP.
     // The key lookup reads the store (once per recipient), so it runs on a
@@ -1198,6 +1310,7 @@ pub fn present(
     let window_for_populate = window.clone();
     let banner_for_populate = banner.clone();
     let banner_action_for_populate = Rc::clone(&banner_action);
+    let toast_for_populate = Rc::clone(&compose_toast);
 
     // Populate templates list
     // The template list comes from the store: it is read on a worker and
@@ -1211,6 +1324,7 @@ pub fn present(
         let mark_dirty = Rc::clone(&mark_dirty);
         let banner_action = Rc::clone(&banner_action_for_populate);
         let generation = Rc::clone(&templates_generation);
+        let compose_toast = Rc::clone(&toast_for_populate);
         Rc::new(move || {
             while let Some(child) = templates_list.first_child() {
                 templates_list.remove(&child);
@@ -1230,6 +1344,7 @@ pub fn present(
             let insert_popover_for_save = insert_popover.clone();
             let banner = banner_for_populate.clone();
             let window = window_for_populate.clone();
+            let compose_toast = Rc::clone(&compose_toast);
             save_row.connect_activated(move |_| {
                 insert_popover_for_save.popdown();
                 save_as_template_dialog(
@@ -1239,6 +1354,7 @@ pub fn present(
                     &subject_row,
                     &webview,
                     &banner,
+                    &compose_toast,
                 );
             });
             templates_list.append(&save_row);
@@ -1895,6 +2011,7 @@ pub fn present(
         let mark_clean = Rc::clone(&mark_clean);
         let mark_dirty = Rc::clone(&mark_dirty);
         let generation = Rc::clone(&dirty_generation);
+        let compose_toast = Rc::clone(&compose_toast);
         Rc::new(move |force: bool| {
             if !force && !dirty.get() {
                 return;
@@ -1907,6 +2024,7 @@ pub fn present(
             let mark_clean = Rc::clone(&mark_clean);
             let mark_dirty = Rc::clone(&mark_dirty);
             let generation = Rc::clone(&generation);
+            let compose_toast = Rc::clone(&compose_toast);
             snapshot(Box::new(move |result| match result {
                 Ok(outgoing) => {
                     // Building the draft encodes the body and every
@@ -1931,21 +2049,12 @@ pub fn present(
                                 // must not replace an action the user still has
                                 // to take.
                                 if !matches!(banner_action.get(), 3 | 4) || !banner.is_revealed() {
-                                    banner_action.set(0);
-                                    banner.set_button_label(None::<&str>);
+                                    // Transient confirmation: a toast, not a
+                                    // banner (GNOME HIG feedback patterns).
                                     let saved_title = format!("Draft saved {}", now_hh_mm())
                                         .trim_end()
                                         .to_owned();
-                                    banner.set_title(&saved_title);
-                                    banner.set_revealed(true);
-                                    // M4-E: auto-hide transient confirmation.
-                                    let banner_hide = banner.clone();
-                                    let expected = saved_title;
-                                    glib::timeout_add_seconds_local_once(3, move || {
-                                        if banner_hide.title().as_str() == expected {
-                                            banner_hide.set_revealed(false);
-                                        }
-                                    });
+                                    compose_toast(&saved_title);
                                 }
                             }
                             Ok(Err(error)) => {
@@ -2527,6 +2636,7 @@ fn save_as_template_dialog(
     subject_row: &adw::EntryRow,
     webview: &WebView,
     banner: &adw::Banner,
+    compose_toast: &Rc<dyn Fn(&str)>,
 ) {
     let dialog = adw::AlertDialog::builder()
         .heading("Save as template")
@@ -2550,6 +2660,7 @@ fn save_as_template_dialog(
     let banner = banner.clone();
     let webview = webview.clone();
     let subject_row = subject_row.clone();
+    let compose_toast = Rc::clone(compose_toast);
 
     dialog.connect_response(None, move |_dialog: &adw::AlertDialog, response| {
         if response == "save" {
@@ -2566,6 +2677,7 @@ fn save_as_template_dialog(
                 let mailin = std::sync::Arc::clone(&app.mailin);
                 let banner = banner.clone();
                 let webview = webview.clone();
+                let compose_toast = Rc::clone(&compose_toast);
                 webview.evaluate_javascript(
                     "document.body.innerText",
                     None,
@@ -2584,6 +2696,7 @@ fn save_as_template_dialog(
                         // Writing to the store happens on a worker.
                         let mailin = std::sync::Arc::clone(&mailin);
                         let banner = banner.clone();
+                        let compose_toast = Rc::clone(&compose_toast);
                         crate::background::spawn_result(
                             move || {
                                 mailin
@@ -2594,15 +2707,8 @@ fn save_as_template_dialog(
                             },
                             move |result| match result {
                                 Ok(Ok(())) => {
-                                    banner.set_button_label(None::<&str>);
-                                    banner.set_title("Template saved");
-                                    banner.set_revealed(true);
-                                    let banner_hide = banner.clone();
-                                    glib::timeout_add_seconds_local_once(3, move || {
-                                        if banner_hide.title().as_str() == "Template saved" {
-                                            banner_hide.set_revealed(false);
-                                        }
-                                    });
+                                    // Transient confirmation: a toast (P1-G2).
+                                    compose_toast("Template saved");
                                 }
                                 Ok(Err(error)) => {
                                     banner.set_button_label(None::<&str>);
