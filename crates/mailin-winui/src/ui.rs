@@ -335,6 +335,15 @@ pub fn set_landmark(
     Ok(())
 }
 
+/// Announce an item's position within a set ("item X of Y") to screen readers
+/// (12.2). `position` is 1-based; `size` is the total count.
+pub fn set_position_in_set(element: &impl Interface, position: i32, size: i32) -> Result<()> {
+    let dependency: mailin_winui_sys::DependencyObject = element.cast()?;
+    mailin_winui_sys::AutomationProperties::SetPositionInSet(&dependency, position)?;
+    mailin_winui_sys::AutomationProperties::SetSizeOfSet(&dependency, size)?;
+    Ok(())
+}
+
 /// An icon button with a label beside it. Used for the toolbar, where text
 /// keeps the action discoverable while the glyph speeds up recognition.
 pub fn icon_button(

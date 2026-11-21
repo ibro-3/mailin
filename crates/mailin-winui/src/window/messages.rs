@@ -288,7 +288,8 @@ impl MainWindow {
             .drain()
             .collect::<HashMap<_, _>>();
         let _ = ui::clear(&self.widgets.message_list);
-        for message in &messages {
+        let total = messages.len() as i32;
+        for (index, message) in messages.iter().enumerate() {
             let ticked = selected.contains(&message.id);
             let signature = message_row_signature(message, density);
             let rendered = match old_rows.remove(&message.id) {
@@ -332,6 +333,8 @@ impl MainWindow {
                 }
             };
             self.sync_rendered_row(&rendered, ticked);
+            // "item X of Y" for screen readers (12.2).
+            let _ = ui::set_position_in_set(&rendered.row, index as i32 + 1, total);
             self.checkboxes.borrow_mut().push(rendered.checkbox.clone());
             self.rows_by_id
                 .borrow_mut()
@@ -428,7 +431,8 @@ impl MainWindow {
             .drain()
             .collect::<HashMap<_, _>>();
         let _ = ui::clear(&self.widgets.message_list);
-        for message in &flat_messages {
+        let total = flat_messages.len() as i32;
+        for (index, message) in flat_messages.iter().enumerate() {
             let ticked = selected.contains(&message.id);
             let root_key = message
                 .thread_root_key
@@ -480,6 +484,8 @@ impl MainWindow {
                 }
             };
             self.sync_rendered_row(&rendered, ticked);
+            // "item X of Y" for screen readers (12.2).
+            let _ = ui::set_position_in_set(&rendered.row, index as i32 + 1, total);
             self.checkboxes.borrow_mut().push(rendered.checkbox.clone());
             self.rows_by_id
                 .borrow_mut()
