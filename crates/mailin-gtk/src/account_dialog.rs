@@ -12,14 +12,16 @@ use std::time::Duration;
 
 use adw::prelude::*;
 use gtk::accessible::Property;
-use gtk::glib;
+use gtk::{gio, glib};
 use mailin_core::{
     Account, AccountId, AuthMethod, OAuth2Tokens, OAuthProvider, PendingAuthorization, Security,
 };
 use secrecy::ExposeSecret;
 
 use crate::app::AppState;
-use crate::autoconfig::{self, PROVIDER_PRESETS, ProviderPreset, Suggestion};
+use crate::autoconfig::{
+    self, PROVIDER_PRESETS, ProviderPreset, QUICK_CONNECT_PRESETS, Suggestion,
+};
 
 /// Error/status line at the bottom of the wizard. Both semantic classes are
 /// always cleared first so stale styling (e.g. a red "Testing connection…"
@@ -187,6 +189,34 @@ pub fn present(
         .description("Server settings are detected from your email address.")
         .build();
     identity.add(&email_row);
+    // A single entry point for the two providers with a bundled client ID.
+    // The menu is explicit: it never infers a provider from the address, so
+    // the user's choice always wins over domain detection.
+    let quick_menu = gio::Menu::new();
+    for preset in QUICK_CONNECT_PRESETS {
+        let item = gio::MenuItem::new(Some(preset.oauth_provider().label()), None);
+        item.set_action_and_target_value(
+            Some("quick.connect"),
+            Some(&glib::Variant::from(email_provider_index(preset) as i32)),
+        );
+        quick_menu.append_item(&item);
+    }
+    let quick_connect = gtk::MenuButton::builder()
+        .label("Connect with…")
+        .menu_model(&quick_menu)
+        .build();
+    // Not a suggested action: the header's Save is the dialog's one primary
+    // button. This entry point is discoverable by its position next to the
+    // address field instead.
+    quick_connect.add_css_class("pill");
+    quick_connect.update_property(&[Property::Label("Connect with Google or Microsoft")]);
+    let quick_connect_row = adw::ActionRow::builder()
+        .title("One-click sign-in")
+        .subtitle("Google or Microsoft")
+        .build();
+    quick_connect_row.add_suffix(&quick_connect);
+    quick_connect_row.set_visible(mode == AccountDialogMode::Add);
+    identity.add(&quick_connect_row);
     identity.add(&quick_row);
     identity.add(&password_row);
     // A single line of provider guidance stays here: for Outlook it is the
@@ -840,10 +870,11 @@ pub fn present(
     }
 
     // Sign in with the system browser and wait for the loopback redirect on a
-    // background thread. Poll the channel from the GTK main loop.
+    // background thread. Poll the channel from the GTK main loop. Shared by
+    // the existing button and the quick-connect menu.
     let oauth_waiting = Rc::new(std::cell::Cell::new(false));
     let oauth_cancelled = Rc::new(std::cell::Cell::new(false));
-    oauth_sign_in.connect_clicked({
+    let start_oauth_sign_in: Rc<dyn Fn()> = {
         let oauth_tokens = Rc::clone(&oauth_tokens);
         let oauth_status = oauth_status.clone();
         let oauth_sign_in = oauth_sign_in.clone();
@@ -852,7 +883,7 @@ pub fn present(
         let email_row = email_row.clone();
         let oauth_waiting = Rc::clone(&oauth_waiting);
         let oauth_cancelled = Rc::clone(&oauth_cancelled);
-        move |_| {
+        Rc::new(move || {
             if oauth_waiting.get() {
                 oauth_cancelled.set(true);
                 oauth_waiting.set(false);
@@ -912,7 +943,8 @@ pub fn present(
                     return glib::ControlFlow::Break;
                 }
                 if started.elapsed() > Duration::from_secs(12)
-                    && oauth_status.text().as_str() == "Waiting for the browser to complete sign-in…"
+                    && oauth_status.text().as_str()
+                        == "Waiting for the browser to complete sign-in…"
                 {
                     oauth_status.set_text(
                         "Still waiting for the browser to complete sign-in… You can cancel and try again.",
@@ -957,8 +989,47 @@ pub fn present(
                     }
                 }
             });
+        })
+    };
+    oauth_sign_in.connect_clicked({
+        let start = Rc::clone(&start_oauth_sign_in);
+        move |_| start()
+    });
+
+    // One-click sign-in: choosing a provider from the menu is an explicit
+    // override, so it wins over any domain guessed from the email address.
+    let quick_action = gio::SimpleAction::new("connect", Some(glib::VariantTy::INT32));
+    quick_action.connect_activate({
+        let auth_method_row = auth_method_row.clone();
+        let oauth_provider_row = oauth_provider_row.clone();
+        let provider_preset_row = provider_preset_row.clone();
+        let email_row = email_row.clone();
+        let oauth_status = oauth_status.clone();
+        let start = Rc::clone(&start_oauth_sign_in);
+        move |_, parameter| {
+            let Some(index) = parameter.and_then(|value| value.get::<i32>()) else {
+                return;
+            };
+            let Some(preset) = email_provider_at(index as u32) else {
+                return;
+            };
+            provider_preset_row.set_selected(index as u32);
+            auth_method_row.set_selected(auth_index(AuthMethod::OAuth2));
+            oauth_provider_row.set_selected(provider_index(preset.oauth_provider()));
+            if email_row.text().trim().is_empty() {
+                email_row.grab_focus();
+                oauth_status.set_text("Enter your email address first, then connect again.");
+                oauth_status.remove_css_class("success");
+                oauth_status.add_css_class("error");
+                oauth_status.set_visible(true);
+                return;
+            }
+            start();
         }
     });
+    let quick_group = gio::SimpleActionGroup::new();
+    quick_group.add_action(&quick_action);
+    quick_connect.insert_action_group("quick", Some(&quick_group));
 
     // Fill server fields from the address domain while they are still the
     // values we suggested ourselves. Anything the user typed is preserved.
@@ -2084,12 +2155,13 @@ pub fn present(
                         dialog_ok.close();
                     },
                     move |e| {
-                        let alert = gtk::AlertDialog::builder()
-                            .message("Couldn't remove account")
-                            .detail(e)
+                        let alert = adw::AlertDialog::builder()
+                            .heading("Couldn't remove account")
+                            .body(e)
                             .build();
-                        alert.set_buttons(&["OK"]);
-                        alert.set_default_button(0);
+                        alert.add_response("ok", "OK");
+                        alert.set_default_response(Some("ok"));
+                        alert.set_close_response("ok");
                         let p = dialog_err
                             .root()
                             .and_then(|r| r.downcast::<gtk::Window>().ok());
@@ -2225,6 +2297,15 @@ fn email_provider_at(index: u32) -> Option<ProviderPreset> {
     index
         .checked_sub(1)
         .and_then(|offset| PROVIDER_PRESETS.get(offset as usize).copied())
+}
+
+/// Combo index of a preset in the email-provider list (entry 0 is Automatic).
+fn email_provider_index(preset: ProviderPreset) -> u32 {
+    PROVIDER_PRESETS
+        .iter()
+        .position(|candidate| *candidate == preset)
+        .unwrap_or(0) as u32
+        + 1
 }
 
 /// True for the trailing "Other IMAP server" entry: an explicit request for
@@ -2727,6 +2808,18 @@ fn edit_contact_dialog(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quick_connect_targets_point_at_the_matching_presets() {
+        for preset in QUICK_CONNECT_PRESETS {
+            let index = email_provider_index(preset);
+            assert_eq!(email_provider_at(index), Some(preset));
+            assert_eq!(
+                provider_at(provider_index(preset.oauth_provider())),
+                preset.oauth_provider()
+            );
+        }
+    }
 
     fn sample() -> Draft {
         Draft {

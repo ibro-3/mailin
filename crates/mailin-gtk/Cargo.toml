@@ -27,7 +27,9 @@ serde_json = { version = "1.0", features = ["preserve_order"] }
 mail-parser = { version = "0.11", features = ["full_encoding"] }
 gdk = { package = "gdk4", version = "0.11" }
 gdk-pixbuf = { version = "0.22" }
-libadwaita = { version = "0.9", features = ["v1_5"] }
+# `gtk_v4_10` gates AdwDialog (libadwaita 1.5); the system requirement is
+# unchanged because the gtk4 dependency already asks for 4.10.
+libadwaita = { version = "0.9", features = ["v1_5", "gtk_v4_10"] }
 webkit6 = "0.6"
 tokio = { workspace = true, features = ["sync", "net", "rt-multi-thread"] }
 tracing.workspace = true

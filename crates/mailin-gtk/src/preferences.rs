@@ -1118,12 +1118,13 @@ fn attach_numeric_validation(
 /// Show the "could not save preferences" alert, parented to `parent` so it
 /// is modal to the window the user is working in.
 fn show_config_error(message: &str, parent: Option<&gtk::Window>) {
-    let alert = gtk::AlertDialog::builder()
-        .message("Couldn't save preferences")
-        .detail(message)
+    let alert = adw::AlertDialog::builder()
+        .heading("Couldn't save preferences")
+        .body(message)
         .build();
-    alert.set_buttons(&["OK"]);
-    alert.set_default_button(0);
+    alert.add_response("ok", "OK");
+    alert.set_default_response(Some("ok"));
+    alert.set_close_response("ok");
     let parent = parent.cloned();
     gtk::glib::spawn_future_local(async move {
         let _ = alert.choose_future(parent.as_ref()).await;
@@ -1212,22 +1213,22 @@ fn show_save_error(
     dirty: Rc<std::cell::Cell<bool>>,
     parent: Option<gtk::Window>,
 ) {
-    let alert = gtk::AlertDialog::builder()
-        .message("Couldn't save preferences")
-        .detail(format!(
+    let alert = adw::AlertDialog::builder()
+        .heading("Couldn't save preferences")
+        .body(format!(
             "{message}\n\nYour changes are kept in this window's memory; retry the save or discard them."
         ))
         .build();
-    alert.set_buttons(&["Discard changes", "Retry save"]);
-    alert.set_cancel_button(0);
-    alert.set_default_button(1);
+    alert.add_responses(&[("discard", "Discard changes"), ("retry", "Retry save")]);
+    alert.set_response_appearance("discard", adw::ResponseAppearance::Destructive);
+    alert.set_default_response(Some("retry"));
+    alert.set_close_response("discard");
     gtk::glib::spawn_future_local(async move {
         let response = alert.choose_future(parent.as_ref()).await;
-        match response {
-            // 1 = Retry save.
-            Ok(1) => attempt_save(candidate, paths, app, on_saved, generation, dirty, parent),
-            // 0 = Discard changes: drop the unsaved edits explicitly.
-            Ok(0) => dirty.set(false),
+        match response.as_str() {
+            "retry" => attempt_save(candidate, paths, app, on_saved, generation, dirty, parent),
+            // Closing the dialog discards the unsaved edits, as with Cancel.
+            "discard" => dirty.set(false),
             _ => {}
         }
     });

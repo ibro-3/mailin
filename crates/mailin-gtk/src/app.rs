@@ -3,7 +3,7 @@
 
 use gtk::glib;
 use libadwaita as adw;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -84,6 +84,18 @@ pub fn run() -> glib::ExitCode {
     });
     application.add_action(&present);
 
+    // Quit lives on the application, not the window: Ctrl+Q must work even
+    // when only the startup recovery window is on screen. It closes windows
+    // gracefully so their close-request handlers can save geometry and offer
+    // the unsaved-draft prompt; see `quit_gracefully`.
+    let quit = gtk::gio::SimpleAction::new("quit", None);
+    quit.connect_activate({
+        let application = application.clone();
+        move |_, _| quit_gracefully(&application)
+    });
+    application.add_action(&quit);
+    application.set_accels_for_action("app.quit", &["<Control>q"]);
+
     // Startup runs once; activation runs for every new window request.
     let state: Rc<RefCell<Option<Rc<AppState>>>> = Rc::new(RefCell::new(None));
     let startup_error: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
@@ -152,6 +164,34 @@ pub fn run() -> glib::ExitCode {
     });
 
     application.run()
+}
+
+/// Quit by closing windows, never by calling `application.quit()` first.
+///
+/// `Gio.Application.quit()` is immediate: GTK destroys the windows without
+/// emitting `close-request`, which would skip the main window's geometry save
+/// and the composer's "Save draft?" guard. Closing each window first gives
+/// those handlers a chance to run. A window whose close-request returns
+/// `Stop` stays open, so the quit is correctly cancelled; the application only
+/// quits once every window has actually been destroyed.
+fn quit_gracefully(application: &adw::Application) {
+    let windows = application.windows();
+    if windows.is_empty() {
+        application.quit();
+        return;
+    }
+    let remaining = Rc::new(Cell::new(windows.len()));
+    for window in windows {
+        let remaining = Rc::clone(&remaining);
+        let application = application.clone();
+        window.connect_destroy(move |_| {
+            remaining.set(remaining.get().saturating_sub(1));
+            if remaining.get() == 0 {
+                application.quit();
+            }
+        });
+        window.close();
+    }
 }
 
 /// Attempt to open the application state. Applies the theme and CSS on
@@ -356,7 +396,7 @@ fn show_startup_recovery(
 
     quit.connect_clicked({
         let app = application.clone();
-        move |_| app.quit()
+        move |_| quit_gracefully(&app)
     });
 }
 
@@ -369,43 +409,20 @@ pub fn apply_theme(theme: Theme) {
     adw::StyleManager::default().set_color_scheme(scheme);
 }
 
-/// Application-wide styles that libadwaita does not provide: the reader's
-/// remote-content banner needs a tinted background for its two actions.
+/// Load the application-wide styles from `style.css`.
+///
+/// The stylesheet is kept in its own file so it can be edited, diffed and
+/// linted as CSS; `include_str!` still embeds it in the binary, so there is no
+/// runtime file dependency and no build script. It uses libadwaita's CSS custom
+/// properties rather than the legacy `@name` colors, so every state follows
+/// the active theme (including high contrast) without reloading the provider
+/// when the scheme changes.
 fn install_css() {
     let Some(display) = gtk::gdk::Display::default() else {
         return;
     };
     let provider = gtk::CssProvider::new();
-    provider.load_from_string(
-        ".remote-banner {\
-           background-color: alpha(@accent_color, 0.16);\
-           border-radius: 8px;\
-           padding: 6px;\
-         }\
-         @keyframes spin {\
-           to { transform: rotate(360deg); }\
-         }\
-         .sync-status-idle {\
-           color: @disabled_text_color;\
-         }\
-         .sync-status-syncing {\
-           color: @accent_color;\
-           animation: spin 1s linear infinite;\
-         }\
-         .sync-status-connected {\
-           color: @success_color;\
-         }\
-         .sync-status-offline {\
-           color: @warning_color;\
-         }\
-         .sync-status-error {\
-           color: @error_color;\
-         }\
-         progressbar.mailin-skeleton {\
-           min-width: 48px;\
-           min-height: 10px;\
-         }",
-    );
+    provider.load_from_string(include_str!("style.css"));
     gtk::style_context_add_provider_for_display(
         &display,
         &provider,

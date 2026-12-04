@@ -56,16 +56,6 @@ use webkit6::javascriptcore::Value as JSValue;
 use webkit6::prelude::*;
 use webkit6::{UserContentManager, WebView};
 
-/// Editor background matching the document's `light-dark()` palette, so the
-/// WebView does not flash the wrong scheme before the document loads.
-fn editor_background(dark: bool) -> gdk::RGBA {
-    if dark {
-        gdk::RGBA::new(0.117647, 0.117647, 0.117647, 1.0) // #1e1e1e
-    } else {
-        gdk::RGBA::new(1.0, 1.0, 1.0, 1.0) // #ffffff
-    }
-}
-
 /// Maximum size of a single attached file, shared with the WinUI client.
 /// Larger files would make the SQLite outbox and the SMTP submission
 /// needlessly fragile.
@@ -350,17 +340,10 @@ pub fn present(
         .build();
     webview.set_vexpand(true);
     webview.set_hexpand(true);
-    // The editor follows the app color scheme like every other surface
-    // (P1-G2): match the document's light-dark() palette so the view does not
-    // flash white behind a dark window, and track scheme changes live.
-    let style_manager = adw::StyleManager::default();
-    webview.set_background_color(&editor_background(style_manager.is_dark()));
-    {
-        let webview = webview.clone();
-        style_manager.connect_dark_notify(move |manager| {
-            webview.set_background_color(&editor_background(manager.is_dark()));
-        });
-    }
+    // The editor follows the app color scheme like every other surface:
+    // shared with the reader so light, dark and high-contrast palettes stay in
+    // sync, without leaking a strong reference into the global style manager.
+    crate::html::follow_color_scheme(&webview);
     // Respect the desktop text-scaling factor, like the reader (P1-G2).
     crate::html::follow_text_scaling(&webview);
 

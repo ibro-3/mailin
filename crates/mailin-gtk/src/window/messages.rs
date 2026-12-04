@@ -4,8 +4,103 @@
 //! [`MainWindow`] and reach its widgets and state through `self`.
 
 use super::*;
+use mailin_core::config::QuickAction;
+
+/// Everything a message row renders or reacts to. Rows are kept across
+/// refreshes while this signature matches; only changed rows are rebuilt.
+///
+/// The whole header is compared rather than a hand-picked list of fields: the
+/// context menu captures a clone of it, so any change must invalidate the row.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct RowSignature {
+    message: MessageHeader,
+    /// Only the displayed time is stored, not `now`: that string changes at
+    /// minute/day boundaries, while a raw timestamp would rebuild every row on
+    /// every refresh.
+    time: String,
+    density: MessageListDensity,
+    highlight: Option<String>,
+    quick_actions: bool,
+    quick_action_items: Vec<QuickAction>,
+}
+
+fn row_signature(
+    message: &MessageHeader,
+    now: i64,
+    density: MessageListDensity,
+    highlight: Option<&str>,
+    quick_actions: bool,
+    quick_action_items: &[QuickAction],
+) -> RowSignature {
+    RowSignature {
+        message: message.clone(),
+        time: format::list_time(now, message.sent_at.unwrap_or(message.received_at)),
+        density,
+        highlight: highlight.map(str::to_owned),
+        quick_actions,
+        quick_action_items: quick_action_items.to_vec(),
+    }
+}
 
 impl MainWindow {
+    /// Replace the visible rows, reusing the widgets (and their gesture,
+    /// context-menu and drag controllers) for messages whose signature did
+    /// not change. This keeps a 200 ms sync event from re-creating a page of
+    /// up to 1000 rows on the UI thread.
+    fn render_message_rows(
+        &self,
+        messages: &[MessageHeader],
+        now: i64,
+        density: MessageListDensity,
+        highlight_query: Option<&str>,
+        quick_actions_enabled: bool,
+        quick_action_items: Vec<QuickAction>,
+    ) {
+        let list = &self.widgets.message_list;
+        clear_list(list);
+        let mut cache = self.message_rows.borrow_mut();
+        let mut next = std::collections::HashMap::with_capacity(messages.len());
+
+        for message in messages {
+            let signature = row_signature(
+                message,
+                now,
+                density,
+                highlight_query,
+                quick_actions_enabled,
+                &quick_action_items,
+            );
+            let row = match cache.remove(&message.id) {
+                Some((previous, row)) if previous == signature => row,
+                _ => {
+                    let row = message_row(message, now, density, highlight_query);
+                    if quick_actions_enabled {
+                        attach_quick_actions(
+                            &row,
+                            quick_action_items.clone(),
+                            message.id,
+                            message.folder_id,
+                        );
+                    }
+                    attach_message_context_menu(&row, message, message.folder_id);
+                    let drag_source = gtk::DragSource::new();
+                    drag_source.set_actions(gdk::DragAction::MOVE);
+                    let payload = message.id.to_string();
+                    drag_source.connect_prepare(move |_, _, _| {
+                        Some(gdk::ContentProvider::for_value(&glib::Value::from(
+                            payload.clone(),
+                        )))
+                    });
+                    row.add_controller(drag_source);
+                    row
+                }
+            };
+            list.append(&row);
+            next.insert(message.id, (signature, row));
+        }
+        *cache = next;
+    }
+
     // ------------------------------------------------------------- messages
 
     /// Apply a freshly saved configuration to the widgets that cache values
@@ -249,6 +344,9 @@ impl MainWindow {
 
         self.programmatic.set(true);
         clear_list(&self.widgets.message_list);
+        // Outbox rows have no message id; drop cached message rows so a later
+        // folder refresh cannot re-attach stale widgets.
+        self.message_rows.borrow_mut().clear();
         for entry in &entries {
             self.widgets
                 .message_list
@@ -312,7 +410,6 @@ impl MainWindow {
         };
 
         self.programmatic.set(true);
-        clear_list(&self.widgets.message_list);
         let density = self.app.config.borrow().ui.message_list_density;
         let quick_actions_enabled = self.app.config.borrow().ui.quick_actions;
         let quick_action_items = self.app.config.borrow().ui.quick_action_items.clone();
@@ -321,30 +418,14 @@ impl MainWindow {
             let selection = self.selection.borrow();
             selection.search.then(|| selection.query.clone())
         };
-        for message in &messages {
-            let row = message_row(message, now, density, highlight_query.as_deref());
-            if quick_actions_enabled {
-                attach_quick_actions(
-                    &row,
-                    quick_action_items.clone(),
-                    message.id,
-                    message.folder_id,
-                );
-            }
-            attach_message_context_menu(&row, message, message.folder_id);
-            // Drag source carrying the message id so it can be dropped onto a
-            // folder row to move it.
-            let drag_source = gtk::DragSource::new();
-            drag_source.set_actions(gdk::DragAction::MOVE);
-            let payload = message.id.to_string();
-            drag_source.connect_prepare(move |_, _, _| {
-                Some(gdk::ContentProvider::for_value(&glib::Value::from(
-                    payload.clone(),
-                )))
-            });
-            row.add_controller(drag_source);
-            self.widgets.message_list.append(&row);
-        }
+        self.render_message_rows(
+            &messages,
+            now,
+            density,
+            highlight_query.as_deref(),
+            quick_actions_enabled,
+            quick_action_items,
+        );
         for (index, message) in messages.iter().enumerate() {
             if Some(message.id) != selected && !previous.contains(&message.id) {
                 continue;
@@ -390,7 +471,6 @@ impl MainWindow {
         };
 
         self.programmatic.set(true);
-        clear_list(&self.widgets.message_list);
         let density = self.app.config.borrow().ui.message_list_density;
         let quick_actions_enabled = self.app.config.borrow().ui.quick_actions;
         let quick_action_items = self.app.config.borrow().ui.quick_action_items.clone();
@@ -399,28 +479,14 @@ impl MainWindow {
             selection.search.then(|| selection.query.clone())
         };
 
-        for message in &flat_messages {
-            let row = message_row(message, now, density, highlight_query.as_deref());
-            if quick_actions_enabled {
-                attach_quick_actions(
-                    &row,
-                    quick_action_items.clone(),
-                    message.id,
-                    message.folder_id,
-                );
-            }
-            attach_message_context_menu(&row, message, message.folder_id);
-            let drag_source = gtk::DragSource::new();
-            drag_source.set_actions(gdk::DragAction::MOVE);
-            let payload = message.id.to_string();
-            drag_source.connect_prepare(move |_, _, _| {
-                Some(gdk::ContentProvider::for_value(&glib::Value::from(
-                    payload.clone(),
-                )))
-            });
-            row.add_controller(drag_source);
-            self.widgets.message_list.append(&row);
-        }
+        self.render_message_rows(
+            &flat_messages,
+            now,
+            density,
+            highlight_query.as_deref(),
+            quick_actions_enabled,
+            quick_action_items,
+        );
 
         // Restore selection
         for (index, message) in flat_messages.iter().enumerate() {
@@ -457,6 +523,7 @@ impl MainWindow {
     pub(super) fn clear_messages(&self) {
         self.programmatic.set(true);
         clear_list(&self.widgets.message_list);
+        self.message_rows.borrow_mut().clear();
         self.programmatic.set(false);
         self.messages.borrow_mut().clear();
         self.selection.borrow_mut().message = None;
@@ -570,5 +637,124 @@ impl MainWindow {
             self.reset_scroll.set(true);
             self.refresh_messages();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn message() -> MessageHeader {
+        MessageHeader {
+            id: MessageId(1),
+            folder_id: FolderId(1),
+            uid: 1,
+            message_id: None,
+            thread_key: None,
+            thread_root_key: None,
+            thread_reply_count: 0,
+            thread_depth: 0,
+            subject: "Invoice".into(),
+            from_name: Some("Ada".into()),
+            from_addr: Some("ada@example.com".into()),
+            to_addrs: String::new(),
+            cc_addrs: String::new(),
+            sent_at: Some(100),
+            received_at: 100,
+            snippet: Some("Please find the attached invoice".into()),
+            size: None,
+            flags: Vec::new(),
+            has_attachments: false,
+            body_fetched: false,
+        }
+    }
+
+    #[test]
+    fn row_signature_is_stable_across_identical_refreshes() {
+        let message = message();
+        let signature = row_signature(
+            &message,
+            100,
+            MessageListDensity::Comfortable,
+            None,
+            false,
+            &[],
+        );
+        assert_eq!(
+            signature,
+            row_signature(
+                &message,
+                101,
+                MessageListDensity::Comfortable,
+                None,
+                false,
+                &[]
+            )
+        );
+    }
+
+    #[test]
+    fn row_signature_tracks_every_visual_input() {
+        let message = message();
+        let base = row_signature(
+            &message,
+            100,
+            MessageListDensity::Comfortable,
+            None,
+            false,
+            &[],
+        );
+
+        let mut seen = message.clone();
+        seen.flags.push("\\Seen".into());
+        assert_ne!(
+            base,
+            row_signature(
+                &seen,
+                100,
+                MessageListDensity::Comfortable,
+                None,
+                false,
+                &[]
+            )
+        );
+
+        assert_ne!(
+            base,
+            row_signature(&message, 100, MessageListDensity::Compact, None, false, &[])
+        );
+        assert_ne!(
+            base,
+            row_signature(
+                &message,
+                100,
+                MessageListDensity::Comfortable,
+                Some("invoice"),
+                false,
+                &[]
+            )
+        );
+        assert_ne!(
+            base,
+            row_signature(
+                &message,
+                200,
+                MessageListDensity::Comfortable,
+                None,
+                false,
+                &[]
+            )
+        );
+        assert_ne!(
+            base,
+            row_signature(
+                &message,
+                100,
+                MessageListDensity::Comfortable,
+                None,
+                true,
+                &[QuickAction::Archive]
+            )
+        );
     }
 }

@@ -45,6 +45,40 @@ const MAX_PAGE: u32 = mailin_core::ui_constants::MAX_PAGE;
 const BREAKPOINT_MOBILE: f64 = mailin_core::ui_constants::BREAKPOINT_MOBILE;
 const BREAKPOINT_TABLET: f64 = mailin_core::ui_constants::BREAKPOINT_TABLET;
 
+/// Which panes are visible at a given window width. Kept as a pure decision so
+/// the boundary values can be unit-tested without a display.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LayoutMode {
+    Mobile,
+    Tablet,
+    Desktop,
+}
+
+fn layout_for_width(width: f64) -> LayoutMode {
+    if width < BREAKPOINT_MOBILE {
+        LayoutMode::Mobile
+    } else if width < BREAKPOINT_TABLET {
+        LayoutMode::Tablet
+    } else {
+        LayoutMode::Desktop
+    }
+}
+
+/// Search entry width in characters. A full-width entry plus the header's
+/// icon buttons exceeds the toolbar's minimum width on laptop screens, so
+/// keep it compact until there is room for the long form.
+fn search_width_chars(width: f64) -> i32 {
+    if width >= 1280.0 { 18 } else { 12 }
+}
+
+/// Secondary header controls (history, search scope, manual sync) all have an
+/// identical overflow-menu item and an accelerator. Show them only at desktop
+/// width so the header bar stays sparse on laptops; the search entry and the
+/// sync-status indicator remain at every width.
+fn show_secondary_header_actions(width: f64) -> bool {
+    layout_for_width(width) == LayoutMode::Desktop
+}
+
 #[derive(Debug, Default, Clone)]
 struct Selection {
     account: Option<AccountId>,
@@ -310,6 +344,11 @@ pub struct MainWindow {
     accounts: RefCell<Vec<Account>>,
     folders: RefCell<Vec<Folder>>,
     messages: RefCell<Vec<MessageHeader>>,
+    /// Message rows kept across refreshes, keyed by message id together with
+    /// the content signature they were built from. Unchanged rows are re-used
+    /// instead of rebuilding a whole page on every sync event.
+    message_rows:
+        RefCell<std::collections::HashMap<MessageId, (messages::RowSignature, gtk::ListBoxRow)>>,
     /// Set while widgets are being updated from code; signal handlers ignore
     /// those changes so a refresh never re-enters itself.
     programmatic: Cell<bool>,
@@ -564,6 +603,7 @@ impl MainWindow {
         app_section.append(Some("_Preferences"), Some("win.preferences"));
         app_section.append(Some("_Keyboard shortcuts"), Some("win.show-help-overlay"));
         app_section.append(Some("_About Mailin"), Some("win.about"));
+        app_section.append(Some("_Quit"), Some("app.quit"));
         overflow_menu.append_section(None, &app_section);
         let overflow_button = gtk::MenuButton::builder()
             .icon_name("view-more-symbolic")
@@ -1094,6 +1134,7 @@ impl MainWindow {
             accounts: RefCell::new(Vec::new()),
             folders: RefCell::new(Vec::new()),
             messages: RefCell::new(Vec::new()),
+            message_rows: RefCell::new(std::collections::HashMap::new()),
             programmatic: Cell::new(false),
             selection_mode: Cell::new(false),
             search_generation: Cell::new(0),
@@ -1413,21 +1454,30 @@ impl MainWindow {
             move |_| this.finish_first_run()
         });
 
-        // Shortcuts window (F1 / Ctrl+?)
-        let shortcuts = build_shortcuts_window(&this.widgets.window);
-        // Register as the standard help overlay so GTK exposes it through the
-        // `win.show-help-overlay` action and the window's accessibility tree.
-        this.widgets.window.set_help_overlay(Some(&shortcuts));
+        // Shortcuts dialog (F1 / Ctrl+?). AdwDialog replaces the deprecated
+        // GtkShortcutsWindow. The menu item and the key controller both go
+        // through the same `win.show-help-overlay` action.
+        let shortcuts = build_shortcuts_dialog();
+        let show_shortcuts = gio::SimpleAction::new("show-help-overlay", None);
+        show_shortcuts.connect_activate({
+            let dialog = shortcuts.clone();
+            let window = this.widgets.window.clone();
+            move |_, _| dialog.present(Some(&window))
+        });
+        this.widgets.window.add_action(&show_shortcuts);
         let key_controller = gtk::EventControllerKey::new();
         key_controller.connect_key_pressed({
-            let shortcuts = shortcuts.clone();
+            let window = this.widgets.window.clone();
             let this = Rc::clone(this);
             move |_, keyval, _, state| {
                 let ctrl = state.contains(ModifierType::CONTROL_MASK);
                 if keyval == Key::F1 || (ctrl && (keyval == Key::question || keyval == Key::slash))
                 {
-                    shortcuts.set_visible(true);
-                    shortcuts.present();
+                    let _ = gtk::prelude::WidgetExt::activate_action(
+                        &window,
+                        "win.show-help-overlay",
+                        None,
+                    );
                     glib::Propagation::Stop
                 } else if keyval == Key::Escape && this.selection_mode.get() {
                     // Escape leaves multi-select from anywhere in the window,
@@ -1461,23 +1511,23 @@ impl MainWindow {
         let apply_breakpoints = {
             let this = Rc::clone(this);
             move |width: f64| {
-                let is_mobile = width < BREAKPOINT_MOBILE;
-                let is_tablet = (BREAKPOINT_MOBILE..BREAKPOINT_TABLET).contains(&width);
-                let is_desktop = width >= BREAKPOINT_TABLET;
+                let mode = layout_for_width(width);
+                let is_mobile = mode == LayoutMode::Mobile;
+                let is_tablet = mode == LayoutMode::Tablet;
 
                 let mut selection = this.selection.borrow_mut();
                 selection.window_width = width;
                 selection.is_mobile = is_mobile;
                 drop(selection);
 
-                // Search scope stays visible in the header at every width;
-                // update_account_chrome only hides it when there is no mail.
+                // Secondary header actions follow the same desktop-only rule
+                // in update_account_chrome; the overflow menu always stays.
                 this.widgets.overflow_button.set_visible(true);
                 // E16: at 640×480 (and 200% zoom) the search entry keeps a
                 // usable width without pushing the header past the edge.
                 this.widgets
                     .search
-                    .set_width_chars(if is_desktop { 18 } else { 12 });
+                    .set_width_chars(search_width_chars(width));
                 // Header visibility also depends on whether any account
                 // exists, so keep it in one place for both triggers.
                 this.update_account_chrome();
@@ -1555,6 +1605,16 @@ impl MainWindow {
             "max-width: {}px",
             BREAKPOINT_TABLET as i32 - 1
         )) {
+            let bp = adw::Breakpoint::new(cond);
+            let f = Rc::clone(&on_breakpoint);
+            bp.connect_apply(move |_| f());
+            let f = Rc::clone(&on_breakpoint);
+            bp.connect_unapply(move |_| f());
+            this.widgets.window.add_breakpoint(bp);
+        }
+        // Header-only breakpoint: the search entry switches between its
+        // compact and full width without changing the pane layout.
+        if let Ok(cond) = adw::BreakpointCondition::parse("max-width: 1279px") {
             let bp = adw::Breakpoint::new(cond);
             let f = Rc::clone(&on_breakpoint);
             bp.connect_apply(move |_| f());
@@ -2230,10 +2290,29 @@ impl MainWindow {
         });
         this.widgets.window.add_action(&search_all_action);
 
+        // The history popover is shared by the toolbar button and the overflow
+        // menu item. Its parent must be a visible widget, so when the toolbar
+        // button is hidden at narrow widths the menu item anchors it to the
+        // overflow button instead.
+        let history_popover = gtk::Popover::builder().has_arrow(true).build();
+        let history_list = gtk::ListBox::new();
+        history_list.set_selection_mode(gtk::SelectionMode::None);
+        history_popover.set_child(Some(&history_list));
+        history_popover.set_parent(&this.widgets.history_button);
+
         let search_history_action = gio::SimpleAction::new("search-history", None);
         search_history_action.connect_activate({
             let this = Rc::clone(this);
-            move |_, _| this.widgets.history_button.emit_clicked()
+            let popover = history_popover.clone();
+            move |_, _| {
+                let anchor = if this.widgets.history_button.is_visible() {
+                    this.widgets.history_button.clone().upcast::<gtk::Widget>()
+                } else {
+                    this.widgets.overflow_button.clone().upcast::<gtk::Widget>()
+                };
+                popover.set_parent(&anchor);
+                this.widgets.history_button.emit_clicked();
+            }
         });
         this.widgets.window.add_action(&search_history_action);
 
@@ -2258,13 +2337,6 @@ impl MainWindow {
                 }
             }
         });
-
-        // Search history popover (attached to history_button)
-        let history_popover = gtk::Popover::builder().has_arrow(true).build();
-        let history_list = gtk::ListBox::new();
-        history_list.set_selection_mode(gtk::SelectionMode::None);
-        history_popover.set_child(Some(&history_list));
-        history_popover.set_parent(&this.widgets.history_button);
 
         this.widgets.history_button.connect_clicked({
             let this = Rc::clone(this);
@@ -2557,7 +2629,11 @@ impl MainWindow {
 
         if let Some(application) = this.widgets.window.application() {
             for entry in SHORTCUT_ENTRIES {
-                if let Some(action) = entry.action {
+                // app.quit is registered once at startup so it also works
+                // before the first main window exists.
+                if let Some(action) = entry.action
+                    && action != "app.quit"
+                {
                     application.set_accels_for_action(action, &[entry.accel]);
                 }
             }
@@ -2765,7 +2841,7 @@ use attachments::{request_save_attachment, save_attachment_to_dir, save_attachme
 mod rows;
 use rows::SHORTCUT_ENTRIES;
 use rows::{
-    attach_message_context_menu, attach_quick_actions, build_shortcuts_window, clear_box,
+    attach_message_context_menu, attach_quick_actions, build_shortcuts_dialog, clear_box,
     clear_list, failure_body, folder_row, icon_button, loading_body, message_row, notice_body,
     notice_with_action_body, outbox_entry_row, signature_label, skeleton_body, text_body,
 };
@@ -2774,6 +2850,45 @@ pub(crate) use rows::{folder_title, role_icon};
 #[cfg(test)]
 mod tests {
     use super::rows::highlight_terms;
+    use super::{
+        BREAKPOINT_MOBILE, BREAKPOINT_TABLET, LayoutMode, layout_for_width, search_width_chars,
+        show_secondary_header_actions,
+    };
+
+    #[test]
+    fn layout_matches_shared_breakpoints() {
+        assert_eq!(layout_for_width(0.0), LayoutMode::Mobile);
+        assert_eq!(
+            layout_for_width(BREAKPOINT_MOBILE - 1.0),
+            LayoutMode::Mobile
+        );
+        assert_eq!(layout_for_width(BREAKPOINT_MOBILE), LayoutMode::Tablet);
+        assert_eq!(
+            layout_for_width(BREAKPOINT_TABLET - 0.5),
+            LayoutMode::Tablet
+        );
+        assert_eq!(layout_for_width(BREAKPOINT_TABLET), LayoutMode::Desktop);
+        assert_eq!(layout_for_width(2560.0), LayoutMode::Desktop);
+    }
+
+    #[test]
+    fn search_stays_compact_until_the_header_has_room() {
+        assert_eq!(search_width_chars(640.0), 12);
+        assert_eq!(search_width_chars(1180.0), 12);
+        assert_eq!(search_width_chars(1279.0), 12);
+        assert_eq!(search_width_chars(1280.0), 18);
+        assert_eq!(search_width_chars(1920.0), 18);
+    }
+
+    #[test]
+    fn secondary_header_actions_are_desktop_only() {
+        assert!(!show_secondary_header_actions(640.0));
+        assert!(!show_secondary_header_actions(899.0));
+        assert!(!show_secondary_header_actions(BREAKPOINT_MOBILE));
+        assert!(!show_secondary_header_actions(BREAKPOINT_TABLET - 0.5));
+        assert!(show_secondary_header_actions(BREAKPOINT_TABLET));
+        assert!(show_secondary_header_actions(1440.0));
+    }
 
     #[test]
     fn highlight_marks_free_text_terms_only() {

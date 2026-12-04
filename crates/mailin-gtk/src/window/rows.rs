@@ -45,6 +45,7 @@ pub(super) const SHORTCUT_ENTRIES: &[ShortcutEntry] = &[
     ShortcutEntry::action("<Control><Shift>a", "Add account", "win.add-account"),
     ShortcutEntry::action("<Control><Shift>n", "New folder", "win.new-folder"),
     ShortcutEntry::action("<Control>comma", "Preferences", "win.preferences"),
+    ShortcutEntry::action("<Control>q", "Quit", "app.quit"),
     ShortcutEntry::native(
         "Delete",
         "Move selected messages to Trash (when the message list is active)",
@@ -129,31 +130,56 @@ impl ShortcutEntry {
     }
 }
 
-/// Build the keyboard shortcuts window for the help overlay. Every row is
-/// rendered from [`SHORTCUT_ENTRIES`], the same table the accelerators are
-/// registered from.
-pub(super) fn build_shortcuts_window(parent: &adw::ApplicationWindow) -> gtk::ShortcutsWindow {
-    let shortcuts = gtk::ShortcutsWindow::builder()
+/// Render a GTK accelerator string the way the old `ShortcutsWindow` did:
+/// `<Control><Shift>r` becomes `Ctrl+Shift+R`. `AdwShortcutLabel` would do
+/// this too, but its bindings require libadwaita 1.8 and this build supports
+/// 1.5, so use the equivalent GTK functions available at 4.10.
+fn shortcut_label(accel: &str) -> String {
+    match gtk::accelerator_parse(accel) {
+        Some((key, modifiers)) => gtk::accelerator_get_label(key, modifiers).to_string(),
+        None => accel.to_string(),
+    }
+}
+
+/// Build the keyboard shortcuts dialog for the help overlay.
+///
+/// `AdwDialog` (libadwaita 1.5) replaces `GtkShortcutsWindow`, which was
+/// deprecated in GTK 4.18 and is scheduled for removal in GTK 5. Rows render
+/// from [`SHORTCUT_ENTRIES`], the same table the accelerators are registered
+/// from, so the overlay and the key bindings cannot drift apart.
+pub(super) fn build_shortcuts_dialog() -> adw::Dialog {
+    let dialog = adw::Dialog::builder()
         .title("Keyboard shortcuts")
-        .modal(true)
-        .transient_for(parent)
+        .content_width(520)
+        .content_height(560)
         .build();
 
-    let section = gtk::ShortcutsSection::builder()
-        .title("Keyboard shortcuts")
-        .max_height(300)
+    let list = gtk::ListBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
         .build();
-
+    list.add_css_class("boxed-list");
     for entry in SHORTCUT_ENTRIES {
-        let shortcut = gtk::ShortcutsShortcut::builder()
-            .accelerator(entry.accel)
-            .title(entry.description)
+        let row = adw::ActionRow::builder().title(entry.description).build();
+        let accel = gtk::Label::builder()
+            .label(shortcut_label(entry.accel))
+            .css_classes(["dim-label"])
             .build();
-        section.append(&shortcut);
+        row.add_suffix(&accel);
+        list.append(&row);
     }
 
-    shortcuts.set_child(Some(&section));
-    shortcuts
+    let scroller = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .vexpand(true)
+        .child(&list)
+        .build();
+    let toolbar = adw::ToolbarView::new();
+    // Inside an AdwDialog the header bar shows the dialog title and a close
+    // button automatically.
+    toolbar.add_top_bar(&adw::HeaderBar::new());
+    toolbar.set_content(Some(&scroller));
+    dialog.set_child(Some(&toolbar));
+    dialog
 }
 
 pub(super) fn clear_list(list: &gtk::ListBox) {

@@ -11,13 +11,43 @@ use webkit6::prelude::*;
 
 pub use mailin_core::html::{data_url, document, has_remote_content};
 
-fn webview_background(dark: bool) -> gtk::gdk::RGBA {
-    // Keep in sync with mailin_core::html document() `light-dark()` palette.
+/// WebView background matching the document's `light-dark()` palette. Keep in
+/// sync with `mailin_core::html::document()`.
+///
+/// libadwaita's high-contrast variant keeps the same light/dark palette (it
+/// only strengthens borders), so `is_dark()` is the only palette input here.
+/// High-contrast *text* is handled by the document's `forced-colors` rules.
+pub fn webview_background(manager: &adw::StyleManager) -> gtk::gdk::RGBA {
+    palette_background(manager.is_dark())
+}
+
+/// Pure form of the palette choice, so the mapping can be tested without a
+/// display or a running style manager.
+fn palette_background(dark: bool) -> gtk::gdk::RGBA {
     if dark {
         gtk::gdk::RGBA::new(0.117647, 0.117647, 0.117647, 1.0) // #1e1e1e
     } else {
         gtk::gdk::RGBA::new(1.0, 1.0, 1.0, 1.0) // #ffffff
     }
+}
+
+/// Paint a WebView's background from the active style scheme and follow
+/// dark-mode changes.
+///
+/// The signal handler holds a weak reference: the style manager is a
+/// process-wide singleton, so capturing the view strongly would keep every
+/// closed reader and composer alive for the rest of the session.
+pub fn follow_color_scheme(view: &webkit6::WebView) {
+    let manager = adw::StyleManager::default();
+    view.set_background_color(&webview_background(&manager));
+
+    let weak = gtk::glib::WeakRef::new();
+    weak.set(Some(view));
+    manager.connect_dark_notify(move |manager| {
+        if let Some(view) = weak.upgrade() {
+            view.set_background_color(&webview_background(manager));
+        }
+    });
 }
 
 /// Follow the GNOME text-scaling factor (Settings → Accessibility → Large
@@ -88,16 +118,9 @@ pub fn new_view() -> webkit6::WebView {
         .hexpand(true)
         .vexpand(true)
         .build();
-    // Match the document's `light-dark()` palette so the web view does not
-    // flash white behind dark mail (or black behind light mail) before load.
-    let manager = adw::StyleManager::default();
-    view.set_background_color(&webview_background(manager.is_dark()));
-    {
-        let view = view.clone();
-        manager.connect_dark_notify(move |manager| {
-            view.set_background_color(&webview_background(manager.is_dark()));
-        });
-    }
+    // Match the document's palette (including high contrast) so the web view
+    // does not flash the wrong scheme before load.
+    follow_color_scheme(&view);
     // Respect the desktop text-scaling factor (R3).
     follow_text_scaling(&view);
 
@@ -138,6 +161,20 @@ pub fn new_view() -> webkit6::WebView {
 mod tests {
     use super::*;
     use mailin_core::html;
+
+    #[test]
+    fn webview_palette_matches_document_scheme() {
+        let light = palette_background(false);
+        assert_eq!(
+            (light.red(), light.green(), light.blue(), light.alpha()),
+            (1.0, 1.0, 1.0, 1.0)
+        );
+        let dark = palette_background(true);
+        assert_eq!(
+            (dark.red(), dark.green(), dark.blue(), dark.alpha()),
+            (0.117647, 0.117647, 0.117647, 1.0)
+        );
+    }
 
     #[test]
     fn head_gets_the_policy_and_default_styles() {

@@ -204,18 +204,24 @@ impl MainWindow {
         let has_accounts = !self.accounts.borrow().is_empty();
         let window_width = self.selection.borrow().window_width;
         let widgets = &self.widgets;
-        let is_desktop = window_width >= BREAKPOINT_TABLET;
+        let show_secondary = show_secondary_header_actions(window_width);
 
         widgets.sidebar_toggle.set_visible(has_accounts);
         widgets.select_button.set_visible(has_accounts);
         widgets.compose_button.set_visible(has_accounts);
         widgets.search.set_visible(has_accounts);
-        widgets.scope_button.set_visible(has_accounts);
+        widgets.sync_status.set_visible(has_accounts);
+        // Each of these duplicates an overflow-menu item, so they are the
+        // first to go when the header needs room on a narrow window.
+        widgets
+            .scope_button
+            .set_visible(has_accounts && show_secondary);
         widgets
             .history_button
-            .set_visible(has_accounts && is_desktop);
-        widgets.sync_button.set_visible(has_accounts);
-        widgets.sync_status.set_visible(has_accounts);
+            .set_visible(has_accounts && show_secondary);
+        widgets
+            .sync_button
+            .set_visible(has_accounts && show_secondary);
         if !has_accounts {
             widgets.back_button.set_visible(false);
         }

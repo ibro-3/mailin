@@ -4,5 +4,6 @@
 //! make the same suggestions.
 
 pub use mailin_core::autoconfig::{
-    PROVIDER_PRESETS, ProviderPreset, Suggestion, provider_for_email, suggest,
+    PROVIDER_PRESETS, ProviderPreset, QUICK_CONNECT_PRESETS, Suggestion, provider_for_email,
+    suggest,
 };

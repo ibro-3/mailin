@@ -1,0 +1,59 @@
+/* Application-wide styles that libadwaita does not provide.
+ *
+ * Keep this file in GTK 4 syntax: var() custom properties and color-mix(),
+ * never GTK 3's @define-color / @name colors. All colours resolve through
+ * libadwaita's theme variables, so light, dark and high-contrast follow the
+ * active style manager without reloading the provider.
+ */
+
+/* Reader privacy banner: a tinted surface for the remote-content actions. */
+.remote-banner {
+  background-color: color-mix(in srgb, var(--accent-bg-color) 16%, transparent);
+  border-radius: 8px;
+  padding: 6px;
+}
+
+@keyframes spin {
+  to { transform: rotate(1turn); }
+}
+
+/* Sync status icon states. The idle state follows libadwaita's own
+ * --disabled-opacity (40%/50% depending on the theme) instead of a hard-coded
+ * value, so high-contrast and future themes stay in step. */
+.sync-status-idle {
+  color: color-mix(in srgb, var(--window-fg-color) var(--disabled-opacity), transparent);
+}
+
+.sync-status-syncing {
+  color: var(--accent-color);
+  animation: spin 1s linear infinite;
+}
+
+.sync-status-connected {
+  color: var(--success-color);
+}
+
+.sync-status-offline {
+  color: var(--warning-color);
+}
+
+.sync-status-error {
+  color: var(--error-color);
+}
+
+@media (prefers-contrast: more) {
+  .remote-banner {
+    background-color: transparent;
+    border: 1px solid currentColor;
+  }
+
+  .sync-status-idle {
+    color: var(--window-fg-color);
+  }
+}
+
+/* Placeholder shown while the first message page is loading. */
+progressbar.mailin-skeleton {
+  min-width: 48px;
+  min-height: 10px;
+}
