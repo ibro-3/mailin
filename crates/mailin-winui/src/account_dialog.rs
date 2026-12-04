@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use mailin_core::autoconfig::{
-    self, PROVIDER_PRESETS, ProviderPreset, Suggestion, provider_for_email,
+    self, PROVIDER_PRESETS, ProviderPreset, QUICK_CONNECT_PRESETS, Suggestion, provider_for_email,
 };
 use mailin_core::{
     Account, AccountId, AuthMethod, OAuth2Tokens, OAuthProvider, PendingAuthorization, Security,
@@ -172,6 +172,16 @@ pub fn present(
     let password = ui::password_box("Password")?;
     let password_field = ui::field("Password", &password)?;
     ui::append(&form, &ui::field("Email address", &email)?)?;
+    // One entry point for the two providers with a bundled client ID. The menu
+    // is explicit, so a chosen provider wins over any domain guess. It stays a
+    // regular button: the footer's Save is the dialog's single primary action.
+    let quick_connect = ui::button(
+        "Connect with…",
+        Some("Connect with Google or Microsoft"),
+        Some("Choose Google or Microsoft and sign in with the browser"),
+    )?;
+    ui::set_visible(&quick_connect, mode == AccountDialogMode::Add)?;
+    ui::append(&form, &quick_connect)?;
     ui::append(&form, &password_field)?;
 
     // Passive guidance about the detected provider or guessed hosts, kept on
@@ -743,7 +753,8 @@ pub fn present(
         }
     })?);
 
-    revokers.keep(ui::on_click(&oauth_sign_in, {
+    // Shared by the existing sign-in button and the quick-connect menu.
+    let start_oauth_sign_in: Arc<dyn Fn() + Send + Sync> = Arc::new({
         let window = window.clone();
         let email = email.clone();
         let oauth_provider = oauth_provider.clone();
@@ -799,7 +810,44 @@ pub fn present(
                 }
             });
         }
+    });
+    revokers.keep(ui::on_click(&oauth_sign_in, {
+        let start = Arc::clone(&start_oauth_sign_in);
+        move || start()
     })?);
+
+    // One-click sign-in: attach a menu to the button and configure the same
+    // controls the advanced OAuth panel uses before starting the browser flow.
+    let flyout = mailin_winui_sys::MenuFlyout::new()?;
+    let items = flyout.Items()?;
+    for preset in QUICK_CONNECT_PRESETS {
+        let item = mailin_winui_sys::MenuFlyoutItem::new()?;
+        item.SetText(preset.oauth_provider().label())?;
+        let base: mailin_winui_sys::MenuFlyoutItemBase = item.cast()?;
+        items.Append(&base)?;
+        revokers.keep(item.Click({
+            let auth_method = auth_method.clone();
+            let oauth_provider = oauth_provider.clone();
+            let provider_preset = provider_preset.clone();
+            let email = email.clone();
+            let oauth_status = oauth_status.clone();
+            let start = Arc::clone(&start_oauth_sign_in);
+            move |_, _| {
+                let index = email_provider_index(preset);
+                ui::select_index(&provider_preset, index);
+                ui::select_index(&auth_method, auth_index(AuthMethod::OAuth2));
+                ui::select_index(&oauth_provider, provider_index(preset.oauth_provider()));
+                if ui::text_value(&email).trim().is_empty() {
+                    let _ =
+                        oauth_status.SetText("Enter your email address first, then connect again.");
+                    let _ = ui::set_visible(&oauth_status, true);
+                    return;
+                }
+                start();
+            }
+        })?);
+    }
+    quick_connect.SetFlyout(&flyout)?;
 
     // Sync settings carried into the saved account; a new account gets the defaults.
     let sync = existing_account
@@ -1412,6 +1460,15 @@ fn email_provider_at(index: usize) -> Option<ProviderPreset> {
         .and_then(|offset| PROVIDER_PRESETS.get(offset).copied())
 }
 
+/// Combo index of a preset in the email-provider list (entry 0 is Automatic).
+fn email_provider_index(preset: ProviderPreset) -> usize {
+    PROVIDER_PRESETS
+        .iter()
+        .position(|candidate| *candidate == preset)
+        .unwrap_or(0)
+        + 1
+}
+
 /// An explicit preset wins; a known domain is the fallback. The trailing
 /// "Other IMAP server" entry opts out of quick setup entirely.
 fn quick_provider(index: usize, email: &TextBox) -> Option<ProviderPreset> {
@@ -1532,6 +1589,18 @@ fn new_contact_dialog(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quick_connect_targets_point_at_the_matching_presets() {
+        for preset in QUICK_CONNECT_PRESETS {
+            let index = email_provider_index(preset);
+            assert_eq!(email_provider_at(index), Some(preset));
+            assert_eq!(
+                provider_at(provider_index(preset.oauth_provider())),
+                preset.oauth_provider()
+            );
+        }
+    }
 
     fn sample() -> Draft {
         Draft {
