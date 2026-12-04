@@ -37,6 +37,18 @@ fn assert_contrast(fg: &str, bg: &str, min: f64, label: &str) {
     );
 }
 
+/// The reader/composer WebView palette is shared by both front-ends, so its
+/// text and link colors must be legible against the matching canvas in both
+/// schemes. High contrast uses the system `Canvas`/`CanvasText` pair and is
+/// validated by the platform theme instead of these fixed values.
+#[test]
+fn webkit_document_palette_meets_wcag_aa() {
+    assert_contrast("#1c1c1c", "#ffffff", 4.5, "light body text");
+    assert_contrast("#eeeeee", "#1e1e1e", 4.5, "dark body text");
+    assert_contrast("#1c71d8", "#ffffff", 4.5, "light links");
+    assert_contrast("#78aeed", "#1e1e1e", 4.5, "dark links");
+}
+
 #[test]
 fn winui_default_tokens_meet_wcag_aa() {
     let bg = "#FFFFFF";

@@ -57,6 +57,11 @@ pub fn document_with_nonce(
            blockquote {{ margin-left: 1em; padding-left: 1em;\
                          border-left: 3px solid rgba(128, 128, 128, 0.4); }}\
            a {{ color: light-dark(#1c71d8, #78aeed); }}\
+           @media (forced-colors: active) {{\
+             html, body {{ background: Canvas; color: CanvasText; }}\
+             a {{ color: LinkText; }}\
+             blockquote {{ border-left-color: CanvasText; }}\
+           }}\
          </style>"
     );
     // Lock down navigation and form submission even though the policy already
@@ -933,6 +938,18 @@ mod tests {
             document.find("Content-Security-Policy").unwrap() < document.find("<title>").unwrap()
         );
         assert!(document.contains("script-src 'nonce-"));
+    }
+
+    #[test]
+    fn document_follows_forced_colors_in_high_contrast() {
+        let document = document("<p>Hello</p>", false, &[]);
+        assert!(document.contains("@media (forced-colors: active)"));
+        assert!(document.contains("background: Canvas; color: CanvasText;"));
+        assert!(document.contains("a { color: LinkText; }"));
+        assert!(
+            document.find("@media (forced-colors: active)").unwrap()
+                < document.find("</style>").unwrap()
+        );
     }
 
     #[test]

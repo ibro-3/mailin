@@ -58,6 +58,12 @@ pub const PROVIDER_PRESETS: [ProviderPreset; 6] = [
     ProviderPreset::Gmx,
 ];
 
+/// Providers offered by the account wizard's one-click "Connect with…" menu,
+/// in display order. These are the two with a bundled client ID, so neither
+/// front-end has to guess a provider from the address or ask for setup.
+pub const QUICK_CONNECT_PRESETS: [ProviderPreset; 2] =
+    [ProviderPreset::Gmail, ProviderPreset::Outlook];
+
 impl ProviderPreset {
     /// Human-readable label for the preset.
     pub const fn label(self) -> &'static str {
@@ -300,6 +306,22 @@ mod tests {
             ProviderPreset::Outlook.oauth_provider(),
             OAuthProvider::Microsoft
         );
+    }
+
+    #[test]
+    fn quick_connect_presets_have_bundled_oauth_clients() {
+        assert_eq!(
+            QUICK_CONNECT_PRESETS,
+            [ProviderPreset::Gmail, ProviderPreset::Outlook]
+        );
+        assert_eq!(
+            QUICK_CONNECT_PRESETS.map(|preset| preset.oauth_provider()),
+            [OAuthProvider::Google, OAuthProvider::Microsoft]
+        );
+        for preset in QUICK_CONNECT_PRESETS {
+            assert!(PROVIDER_PRESETS.contains(&preset));
+            assert!(!preset.label().is_empty());
+        }
     }
 
     #[test]
