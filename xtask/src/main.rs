@@ -1447,6 +1447,9 @@ fn release_notes(args: &mut impl Iterator<Item = String>) -> Result<()> {
 /// fill in the version, date and artifact name. Keeping this pure makes it
 /// testable without a release tag.
 fn render_release_notes(template: &str, changelog: &str, version: &str, date: &str) -> String {
+    // `release.yml` passes the git tag (e.g. `v0.1.0` / `v0.1.0-alpha.1`);
+    // the CHANGELOG keys releases without the leading `v`, so match on both.
+    let changelog_key = version.strip_prefix('v').unwrap_or(version);
     let mut out = String::with_capacity(template.len());
     let mut in_comment = false;
     for line in template.lines() {
@@ -1462,6 +1465,9 @@ fn render_release_notes(template: &str, changelog: &str, version: &str, date: &s
         }
         if trimmed.starts_with("- <")
             || trimmed.starts_with("One-paragraph summary")
+            // Unfilled `<...>` placeholders in prose (not just `- ` bullets)
+            // must not leak into published release notes.
+            || trimmed.contains("<paste ")
             || trimmed.is_empty() && out.ends_with("\n\n")
         {
             continue;
@@ -1480,7 +1486,7 @@ fn render_release_notes(template: &str, changelog: &str, version: &str, date: &s
             ("## Known limitations", "Known limitations"),
         ] {
             if line == heading {
-                for bullet in changelog_bullets(changelog, version, source) {
+                for bullet in changelog_bullets(changelog, changelog_key, source) {
                     out.push_str(&bullet);
                     out.push('\n');
                 }
@@ -1555,5 +1561,19 @@ mod tests {
         assert!(!notes.contains("<feature>"));
         assert!(notes.contains("Real highlight"));
         assert!(notes.contains("gh attestation verify mailin-*.flatpak"));
+    }
+
+    #[test]
+    fn release_notes_match_changelog_key_without_leading_v_and_strip_placeholders() {
+        let template = "# Mailin <version> (<date>)\n\n## Highlights\n\n## Fixes\n\n## Known limitations\n\n- Install: <paste install commands or link to the README section>.\n";
+        let changelog = "# Changelog\n\n## [Unreleased]\n\n### Added\n\n- nope\n\n## [0.1.0-alpha.1] - 2026-12-02\n\n### Added\n\n- Real highlight\n\n### Fixed\n\n- Real fix\n\n### Known limitations\n\n- Real caveat\n\n## [0.1.0]\n";
+        // `release.yml` passes the tag, e.g. `v0.1.0-alpha.1`.
+        let notes = render_release_notes(template, changelog, "v0.1.0-alpha.1", "2026-12-02");
+        assert!(notes.starts_with("# Mailin v0.1.0-alpha.1 (2026-12-02)"));
+        assert!(notes.contains("- Real highlight"), "{notes}");
+        assert!(notes.contains("- Real fix"), "{notes}");
+        assert!(notes.contains("- Real caveat"), "{notes}");
+        assert!(!notes.contains("- nope"), "{notes}");
+        assert!(!notes.contains("<paste "), "{notes}");
     }
 }

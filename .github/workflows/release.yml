@@ -206,11 +206,29 @@ jobs:
           retention-days: 90
 
   # ============================================================
+  # Release gate: version agreement + supply-chain audit must pass.
+  # (Human sign-off in RELEASE_BLOCKERS.md is a separate, non-automatable check.)
+  # ============================================================
+  gate:
+    name: Release gate (versions + cargo-deny)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Version agreement
+        run: cargo run -p xtask -- check-versions
+      - name: cargo-deny
+        uses: EmbarkStudios/cargo-deny-action@v2
+
+  # ============================================================
   # GitHub Release
   # ============================================================
   release:
     name: Create GitHub Release
-    needs: [flatpak, windows, attest]
+    needs: [flatpak, windows, attest, gate]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -251,7 +269,9 @@ jobs:
           name: Mailin ${{ github.ref_name }}
           body_path: release-notes.md
           draft: false
-          prerelease: false
+          # A tag containing a SemVer pre-release separator (e.g. v0.1.0-alpha.1)
+          # is published as a GitHub prerelease, not a full release.
+          prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: false
           files: |
             artifacts/flatpak/mailin-*.flatpak

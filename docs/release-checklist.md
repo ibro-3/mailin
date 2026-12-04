@@ -233,7 +233,7 @@ renamed files — never silently deleted.
 - [ ] `flatpak-builder-lint manifest packaging/flatpak/dev.mailin.Mailin.json` passes
 - [ ] `cargo test -p mailin-core --test imap_it -- --ignored` passes (plaintext)
 - [ ] `cargo test -p mailin-core --test imap_it_tls -- --ignored` passes (IMAPS 993 / SMTPS 465)
-- [ ] `cargo test -p mailin-core --test imap_it_starttls -- --ignored` passes (STARTTLS 143/587)
+- [ ] `cargo test -p mailin-core --test imap_it_starttls` passes (STARTTLS 143/587; not ignored)
 - [ ] Flatpak bundle builds and uploads
 - [ ] Windows artifacts build and upload (ZIP, MSIX, EXE, SHA256SUMS)
 - [ ] GitHub Release created with all artifacts

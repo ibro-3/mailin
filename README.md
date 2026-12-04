@@ -35,13 +35,14 @@ never stores passwords outside the OS keyring.
   artifact types (zip, unsigned MSIX, Inno Setup installer).
 - **Both**: OS keyring credentials, offline SQLite cache, accessibility labels
   and keyboard shortcuts, rolling logs and a recovery path for unopenable
-  local data.
+  local data. The account wizard has a "Connect with…" menu for one-click
+  Google / Microsoft sign-in; the advanced form remains for other providers
+  and bring-your-own client IDs.
 
 ## Known limitations
 
 - On Windows, bulk selection uses checkboxes instead of GTK's multi-select
-  list; row widgets are not recycled, though pages load automatically on
-  scroll.
+  list.
 - The Windows MSIX and installer are unsigned: SmartScreen warns on first run.
   Verify the published `SHA256SUMS` and build attestations.
 - **Core APIs present, no UI:** rules, CalDAV/calendar sync and Lua plugins
@@ -50,9 +51,10 @@ never stores passwords outside the OS keyring.
   not exposed as user features. A plugin marketplace, background-on-close and
   macOS are not implemented. Do not treat any of these as working features.
 - The message list fetches one bounded page at a time and loads the next page
-  automatically as you scroll; it does not yet recycle row widgets, so folders
-  with tens of thousands of messages still create more widgets than a fully
-  virtualized list. The data layer is not the bottleneck: `cargo xtask
+  automatically as you scroll. GTK reuses unchanged rows between refreshes;
+  Windows still rebuilds them, and neither front-end is fully virtualized, so
+  folders with tens of thousands of messages still create more widgets than a
+  fully virtualized list. The data layer is not the bottleneck: `cargo xtask
   bench-list` measures a 100-row page at ~0.3 ms (10k) and ~2.5 ms for a deep
   page (50k), with FTS search at ~15 ms / ~75 ms respectively.
 - OAuth2 sign-in uses a shared client ID **when the build supplies one** (set

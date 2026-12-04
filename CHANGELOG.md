@@ -21,6 +21,19 @@ All notable changes to Mailin are documented here. The format follows
 
 ### Changed
 
+- **GTK front-end: modernised the help and styling paths.** The keyboard
+  shortcuts overlay now uses an `AdwDialog` instead of the deprecated
+  `GtkShortcutsWindow` (removed in GTK 5), with F1/Ctrl+? and the app-menu item
+  routed through one `win.show-help-overlay` action and accelerators rendered as
+  readable key names. Added `app.quit` with Ctrl+Q and a Quit item in the app menu; quit
+  closes windows gracefully so geometry is saved and dirty composers still get
+  the "Save draft?" prompt. The application stylesheet moved from an escaped
+  string literal into `crates/mailin-gtk/src/style.css`, using libadwaita's
+  `--disabled-opacity` variable instead of the legacy `@disabled_text_color`.
+- **GTK header bar:** the secondary controls (search scope, history, manual
+  sync) are now shown only at desktop width, since each duplicates an overflow
+  menu item. The search history popover anchors to the overflow button when
+  its toolbar button is hidden, so the menu item keeps working on laptops.
 - The 0.1.0 tag is now treated as a release candidate, not a finished release.
   The remaining checks are tracked in `RELEASE_BLOCKERS.md`.
 - Rules, CalDAV sync and Lua plugins are behind an `experimental` Cargo feature,

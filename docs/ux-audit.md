@@ -144,6 +144,47 @@ accent Retry + copy status line.
 | Desktop action | "Compose New Message". Now "New message". | fixed |
 | i18n | All strings hardcoded English. Post-0.1.0 (wording frozen by the sentence-case pass). | deferred |
 
+## Follow-up pass (2026-11-25)
+
+A GTK-specific pass after the remediation closed the remaining theming and
+list-cost gaps:
+
+| Surface | Change | Status |
+|---|---|---|
+| CSS | `install_css()` uses libadwaita `var()` custom properties and `color-mix()` instead of legacy `@name` colors, plus a `prefers-contrast: more` block. | fixed |
+| Shell | Header search entry stays compact below 1280 px; a third breakpoint switches it back to full width without changing the pane layout. Removes the toolbar minimum-width overflow at laptop widths. | fixed |
+| Theming | Reader and composer share `html::follow_color_scheme()`, which follows dark-mode changes with a weak reference instead of retaining closed WebViews in the global style manager. HTML documents honour `forced-colors: active` for high-contrast text. | fixed |
+| Message list | Rows are cached by id and reused when their signature (header, displayed time, density, search highlight and quick-action settings) is unchanged; only changed rows are rebuilt. | fixed |
+| Dialogs | The last three plain `gtk::AlertDialog` call sites are now `AdwAlertDialog`, with destructive styling on "Discard changes". | fixed |
+| Tests | Pure layout/row-signature helpers are unit-tested; WCAG AA coverage now includes the WebKit document palette. | fixed |
+
+## GTK4 idiom pass (2026-11-27)
+
+A follow-up to remove deprecated APIs and make the GTK stylesheet maintainable:
+
+| Surface | Change | Status |
+|---|---|---|
+| Shortcuts | `GtkShortcutsWindow` (deprecated in GTK 4.18, removed in GTK 5) replaced with an `AdwDialog` built from `AdwActionRow`s; accelerators are rendered as readable key names via GTK's accelerator helpers. F1/Ctrl+? and the app-menu item share one `win.show-help-overlay` action. Rows still come from the single `SHORTCUT_ENTRIES` table. | fixed |
+| Commands | `app.quit` action with Ctrl+Q, plus a Quit item in the GNOME app menu. Quit closes windows through `close-request` before exiting, so geometry is saved and the composer's unsaved-draft prompt still appears. Works from the startup recovery window too. | fixed |
+| CSS | Stylesheet moved out of an escaped Rust string into `crates/mailin-gtk/src/style.css`, embedded with `include_str!`. It uses libadwaita's `--disabled-opacity` variable instead of the legacy `@disabled_text_color`. | fixed |
+| Header | Search scope, history and manual sync are desktop-only; each duplicates an overflow item. The history popover re-parents to the overflow button when its toolbar button is hidden, so the menu item still works. The rule is pure and unit-tested. | fixed |
+
+## One-click connection (2026-11-25)
+
+Both account wizards now offer a single "Connect with…" button with explicit
+Google and Microsoft items. Choosing one selects the matching server preset,
+Authentication = OAuth2 and OAuth provider, fills the bundled client ID and
+starts the browser sign-in. The choice is explicit — it does not infer a
+provider from the address — and the header/footer Save remains the single
+primary action that commits the account.
+
+| Item | Change | Status |
+|---|---|---|
+| Shared policy | `QUICK_CONNECT_PRESETS` in `mailin-core::autoconfig` supplies the two providers and their order to both front-ends. | fixed |
+| GTK | `GtkMenuButton` + `GMenu` with one parameterized action; the sign-in routine is shared with the existing button. | fixed |
+| WinUI | `Button` + `MenuFlyout`, with `MenuFlyoutItem` click handlers reusing the same sign-in routine; no projection regeneration needed. | fixed |
+| Tests | Core list/order test plus combo-index round-trip tests in both wizards. | fixed |
+
 ## Verified strengths (kept)
 
 Undo toasts for every reversible action; permanent delete always confirmed with
